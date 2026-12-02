@@ -1,15 +1,16 @@
-# ADR 0026: Multica v0.7.2 and native task permissions
+# ADR 0026: Multica and native task permissions
 
-Status: Accepted; authorization decision revised 2026-11-01.
+Status: Accepted.
 Date: 2026-10-31
 
 ## Context
 
-The controller and mounted CLI use stable Multica v0.7.2, commit
-`f05a525ac8e82f5e9169ad078e44f166fad6d5c8`. Its task token authenticates as
+The controller and mounted CLI use stable Multica v0.14.0, commit
+`3d2dbf62ad2030b0617ce0db2ba1d88496f94e69`. Its task token authenticates as
 the runtime owner, with the task's agent attribution and workspace binding.
 Workspace-role middleware sees the runtime owner's role: an admin-owned `mat_`
-token has native admin authority. Agent attribution does not downgrade it.
+token can use admin routes that allow task actors. Workspace settings and
+membership changes require a signed-in person.
 
 The initial sandbox method/route allowlist blocked normal platform operations,
 including an explicitly requested project creation and native workflows. The
@@ -52,20 +53,19 @@ support or automatically enable existing paused schedules.
 
 ## Consequences
 
-The current service-admin runtime gives attempts native admin authority within
-Multica. The controller PAT is still not projected into containers. Native human
-actor checks, workspace binding and role refusals remain effective. Allowed
-upstream endpoints may return credentials or modify runtime/platform settings;
-the sandbox does not filter those API responses or mutations.
+The runtime owner grants its workspace role to attempts. Multica applies
+human-actor checks and workspace binding before allowing operations. The
+controller PAT stays outside attempts. Agent-eligible endpoints use
+Multica's native authorization.
 
 The disposable pinned-server contract proves project creation with a repository,
-workflow access, admin success/member refusal through the same relay, native
-credential issuance refusal, cross-workspace refusal, agent-authored comments
+workflow access, refusal of task-token workspace settings writes, a successful
+user settings write, native credential issuance refusal, cross-workspace refusal, agent-authored comments
 and revoked-grant rejection. Production acceptance must use isolated fixture
 work, without changing owner business projects or workflows.
 
 ## References
 
-- [Claim delivery](https://github.com/multica-ai/multica/blob/f05a525ac8e82f5e9169ad078e44f166fad6d5c8/server/internal/handler/daemon.go)
-- [Pinned routes](https://github.com/multica-ai/multica/blob/f05a525ac8e82f5e9169ad078e44f166fad6d5c8/server/cmd/server/router.go)
+- [Claim delivery](https://github.com/multica-ai/multica/blob/3d2dbf62ad2030b0617ce0db2ba1d88496f94e69/server/internal/handler/daemon.go)
+- [Pinned routes](https://github.com/multica-ai/multica/blob/3d2dbf62ad2030b0617ce0db2ba1d88496f94e69/server/cmd/server/router.go)
 - `integration/task_authority_test.go`, `integration/native_claims_test.go`

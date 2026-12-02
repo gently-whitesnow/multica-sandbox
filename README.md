@@ -95,8 +95,9 @@ active.
 
 Use a dedicated user PAT (workspace admin is allowed for controller operations). Tasks
 use Multica's native task-token permissions through the relay (ADR 0026) without
-receiving the controller PAT; at v0.7.2 a task token inherits the runtime owner's
-workspace role (the sandbox does not downgrade it). Add that user to each workspace:
+receiving the controller PAT. A task token inherits the runtime owner's workspace
+role. Multica v0.14.0 reserves workspace settings changes for signed-in people.
+Add the controller user to each workspace:
 the controller discovers membership every 10 s and registers a runtime (public visibility
 is set manually in Multica and never crosses workspaces). An `mdt_` token discovers
 only its bound workspace.
@@ -124,7 +125,7 @@ failure. Reuse the same identity, backend and lock ([ADR 0005](adrs/0005-upstrea
 
 ## Upstream verification
 
-`./scripts/test-upstream.sh` builds unmodified Multica v0.7.2 (ADR 0026) in disposable
+`./scripts/test-upstream.sh` builds unmodified Multica v0.14.0 (ADR 0026) in disposable
 PostgreSQL/server containers and seeds generic tasks in the database (UI creation is
 not covered). Requires Go 1.26.9+, Docker, Git, curl and OpenSSL. Set `VERIFY_SERVICE=1`
 to build and test the Compose controller (loopback HTTP is fixture-only; deployments

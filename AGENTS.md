@@ -16,7 +16,7 @@ from verified behavior.
   nested Docker under sysbox-runc (0019), shared attempt memory pool (0020),
   daemon WebSocket wakeups (0021), inference/identity from Multica env (0022),
   OpenCode ACP and MCP relay (0023), in-house credential relay (0024),
-  metrics and structured logs (0025), Multica 0.7.2 and task capabilities (0026),
+  metrics and structured logs (0025), Multica task permissions (0026),
   provider-neutral JWT identity (0027), auto host resources (0028), dynamic HTTP MCP (0029),
   native env and explicit IAM (0030), controller self-deploy (0031),
   OpenCode background shells and watchdogs (0032), release versions (0033),

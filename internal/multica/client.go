@@ -18,8 +18,8 @@ import (
 	"github.com/gently-whitesnow/multica-sandbox/internal/metrics"
 )
 
-// UpstreamRevision is Multica v0.7.2, the pinned stable release (ADR 0026).
-const UpstreamRevision = "f05a525ac8e82f5e9169ad078e44f166fad6d5c8"
+// UpstreamRevision is Multica v0.14.0, the pinned stable release (ADR 0026).
+const UpstreamRevision = "3d2dbf62ad2030b0617ce0db2ba1d88496f94e69"
 const ProbeProvider = "sandbox-probe"
 
 type Client struct {
