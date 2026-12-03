@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/gently-whitesnow/multica-sandbox/internal/identity"
 	"github.com/gently-whitesnow/multica-sandbox/internal/multica"
 )
 
@@ -33,6 +34,7 @@ type mcpConnection struct {
 	URL         string            `json:"url"`
 	Type        string            `json:"type,omitempty"`
 	Headers     map[string]string `json:"headers,omitempty"`
+	IAM         json.RawMessage   `json:"iam,omitempty"`
 	Enabled     *bool             `json:"enabled,omitempty"`
 	Disabled    bool              `json:"disabled,omitempty"`
 	OAuth       json.RawMessage   `json:"oauth,omitempty"`
@@ -49,6 +51,7 @@ type Remote struct {
 	headers   map[string]string
 	headerEnv []string
 	identity  bool
+	iamScope  string
 }
 
 // Remote carries credentials only inside the controller, never through formatting or JSON.
@@ -111,6 +114,9 @@ func Selection(t multica.Task) (map[string]Remote, []Skipped, error) {
 			continue
 		}
 		if reason := unsupportedMCP(connection); reason != "" {
+			if len(connection.IAM) != 0 {
+				return nil, nil, &MCPConfigurationError{server: name, problem: "iam requires a supported remote HTTP MCP endpoint"}
+			}
 			skipped = append(skipped, Skipped{name, reason})
 			continue
 		}
@@ -183,7 +189,22 @@ func selectMCP(name string, c mcpConnection) (Remote, error) {
 	if err != nil {
 		return Remote{}, fmt.Errorf("%w: MCP server %q: %s", ErrDenied, name, err)
 	}
-	return Remote{Type: "remote", URL: c.URL, headers: headers, identity: managed}, nil
+	var scope string
+	if len(c.IAM) != 0 {
+		if !managed {
+			return Remote{}, &MCPConfigurationError{server: name, problem: "iam requires Authorization: " + IAMAuthorization}
+		}
+		var iam *struct {
+			Scope json.RawMessage `json:"scope"`
+		}
+		if decodeMCP(c.IAM, &iam) != nil || iam == nil {
+			return Remote{}, &MCPConfigurationError{server: name, problem: "iam must be an object with an optional scope"}
+		}
+		if len(iam.Scope) != 0 && (bytes.Equal(iam.Scope, []byte("null")) || json.Unmarshal(iam.Scope, &scope) != nil || scope != "" && !identity.ValidMCPScope(scope)) {
+			return Remote{}, &MCPConfigurationError{server: name, problem: "iam.scope must be empty or one OAuth scope token"}
+		}
+	}
+	return Remote{Type: "remote", URL: c.URL, headers: headers, identity: managed, iamScope: scope}, nil
 }
 
 func decodeMCP(raw []byte, target any) error {

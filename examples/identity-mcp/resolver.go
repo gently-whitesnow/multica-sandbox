@@ -28,7 +28,7 @@ func checkResolvers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err = static.AcquireForMCP(ctx, ref, nil, "http://gateway:8080/mcp"); err != nil {
+	if _, err = static.AcquireForMCP(ctx, ref, nil, "http://gateway:8080/mcp", ""); err != nil {
 		return fmt.Errorf("static identity issuance failed")
 	}
 	secret, err := os.ReadFile("/secrets/client")
@@ -58,10 +58,10 @@ func checkResolvers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err = external.AcquireForMCP(ctx, ref, nil, "http://gateway:8080/mcp"); err != nil {
+	if _, err = external.AcquireForMCP(ctx, ref, nil, "http://gateway:8080/mcp", ""); err != nil {
 		return fmt.Errorf("external identity issuance failed")
 	}
-	if _, err = external.AcquireForMCP(ctx, ref, nil, "http://bad.invalid/mcp#fragment"); err != identity.ErrDenied {
+	if _, err = external.AcquireForMCP(ctx, ref, nil, "http://bad.invalid/mcp#fragment", ""); err != identity.ErrDenied {
 		return fmt.Errorf("malformed MCP recipient accepted")
 	}
 	envConfig := resolverConfig()
@@ -75,7 +75,7 @@ func checkResolvers(ctx context.Context) error {
 	if err = json.Unmarshal(data, &env); err != nil {
 		return err
 	}
-	if _, err = fromEnv.AcquireForMCP(ctx, ref, env, "http://gateway:8080/mcp"); err != nil {
+	if _, err = fromEnv.AcquireForMCP(ctx, ref, env, "http://gateway:8080/mcp", ""); err != nil {
 		return fmt.Errorf("agent env identity issuance failed")
 	}
 	bad := resolverConfig()
@@ -84,7 +84,7 @@ func checkResolvers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err = wrong.AcquireForMCP(ctx, ref, nil, "http://gateway:8080/mcp"); err == nil {
+	if _, err = wrong.AcquireForMCP(ctx, ref, nil, "http://gateway:8080/mcp", ""); err == nil {
 		return fmt.Errorf("wrong Keycloak client accepted")
 	}
 	fmt.Println("PASS static/external/agent-env sources verified real Keycloak identity; wrong client and malformed MCP recipient denied")

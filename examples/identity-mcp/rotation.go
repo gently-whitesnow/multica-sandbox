@@ -43,8 +43,8 @@ type recordingIssuer struct {
 	issued map[string][]identity.AccessToken
 }
 
-func (s *recordingIssuer) AcquireForMCP(ctx context.Context, ref identity.Ref, env identity.Env, url string) (identity.AccessToken, error) {
-	token, err := s.Service.AcquireForMCP(ctx, ref, env, url)
+func (s *recordingIssuer) AcquireForMCP(ctx context.Context, ref identity.Ref, env identity.Env, url, scope string) (identity.AccessToken, error) {
+	token, err := s.Service.AcquireForMCP(ctx, ref, env, url, scope)
 
 	if err == nil {
 		s.Lock()

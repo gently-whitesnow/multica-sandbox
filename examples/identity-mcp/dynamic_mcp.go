@@ -25,7 +25,7 @@ import (
 
 type dynamicIssuer struct{ calls atomic.Int32 }
 
-func (i *dynamicIssuer) AcquireForMCP(_ context.Context, _ identity.Ref, env identity.Env, selected string) (identity.AccessToken, error) {
+func (i *dynamicIssuer) AcquireForMCP(_ context.Context, _ identity.Ref, env identity.Env, selected, _ string) (identity.AccessToken, error) {
 	i.calls.Add(1)
 	values := env.Allowed([]string{identity.EnvClientID, identity.EnvClientSecret})
 	if values[identity.EnvClientID] != "fixture-iam-client" || values[identity.EnvClientSecret] != "fixture-iam-secret" || !strings.Contains(selected, "/identity?") {

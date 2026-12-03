@@ -40,6 +40,15 @@ ordinary headers may coexist. Static headers and `{env:NAME}` retain their own
 credential modes; IAM bootstrap credentials cannot be used as header variables.
 Remove the identity `mcp` and `mcp_anonymous` URL lists and implicit URL matching.
 
+A remote entry with the literal IAM header may include `"iam":{"scope":"docs:read"}`.
+The controller passes this single scope string to the OAuth token endpoint at
+initial acquisition and renewal. The scope and URL come from the same selected
+claim entry. An omitted or empty scope preserves the existing token request.
+With a static or external binding an explicit scope must match the binding's sole configured
+scope, and its resource parameter is preserved. Conflicts and token failures
+deny the connection without an unscoped retry. Issuer JWT checks and network
+policy are unchanged.
+
 Reuse token renewal, opaque attempt grants, stream cancellation and cleanup.
 Neither JWTs nor source credentials enter attempt config, process ENV or logs.
 All selected MCP connections use the configured public proxy, including IAM;

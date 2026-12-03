@@ -32,10 +32,11 @@ type Env interface {
 
 // Credentials cannot be serialized or formatted with their client secret.
 type Credentials struct {
-	ClientID  string
-	secret    string
-	request   TokenRequest
-	principal string
+	ClientID     string
+	secret       string
+	request      TokenRequest
+	principal    string
+	fromAgentEnv bool
 }
 
 func (Credentials) Format(s fmt.State, _ rune)   { fmt.Fprint(s, "<identity credentials>") }

@@ -91,7 +91,7 @@ func TestVerifiedIssuanceAndCredentialRotation(t *testing.T) {
 		}
 	}
 	f.gotSecret = ""
-	if _, err = s.AcquireForMCP(context.Background(), ref(c), nil, "https://user:password@example/mcp"); err != ErrDenied || f.gotSecret != "" {
+	if _, err = s.AcquireForMCP(context.Background(), ref(c), nil, "https://user:password@example/mcp", ""); err != ErrDenied || f.gotSecret != "" {
 		t.Fatal("invalid MCP URL contacted issuer")
 	}
 }
@@ -173,7 +173,7 @@ func TestMCPDeliveryAndIAMParameters(t *testing.T) {
 			f.claims["aud"] = aud
 		}
 		f.claims["realm_access"] = map[string]any{"roles": []string{"arbitrary-role"}}
-		if _, err = s.AcquireForMCP(context.Background(), ref(c), nil, "https://tools.example/mcp"); err != nil || f.gotScope != "profile" || f.gotResource != "https://tools.example" {
+		if _, err = s.AcquireForMCP(context.Background(), ref(c), nil, "https://tools.example/mcp", ""); err != nil || f.gotScope != "profile" || f.gotResource != "https://tools.example" {
 			t.Fatal("delivery depends on recipient permissions or lost IAM parameters", err)
 		}
 	}
@@ -247,15 +247,15 @@ func TestDebugNamesReasonsWithoutSecrets(t *testing.T) {
 	s.SetDebug(func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) })
 	env := agentEnv{EnvClientID: "client-env", EnvClientSecret: "env-secret"}
 	f.claims["azp"] = "client-env"
-	token, err := s.AcquireForMCP(context.Background(), ref(c), env, "https://tools.example/mcp")
+	token, err := s.AcquireForMCP(context.Background(), ref(c), env, "https://tools.example/mcp", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.claims["azp"] = "someone-else"
-	if _, err = s.AcquireForMCP(context.Background(), ref(c), env, "https://tools.example/mcp"); err != ErrDenied {
+	if _, err = s.AcquireForMCP(context.Background(), ref(c), env, "https://tools.example/mcp", ""); err != ErrDenied {
 		t.Fatal("foreign azp accepted")
 	}
-	_, _ = s.AcquireForMCP(context.Background(), ref(c), env, "https://user:password@example/mcp")
+	_, _ = s.AcquireForMCP(context.Background(), ref(c), env, "https://user:password@example/mcp", "")
 	all := strings.Join(lines, "\n")
 	for _, want := range []string{"source=agent_env", "client=client-env", "token issued", `azp "someone-else"`} {
 		if !strings.Contains(all, want) {
