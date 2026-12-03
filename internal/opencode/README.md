@@ -117,7 +117,7 @@ Each attempt emits one `attempt finished` JSON log event (ADR 0025).
 Supported path: persistent controller, Docker projected backend, native OpenCode.
 Evidence is fixture-based, not production certification.
 
-**Pins:** Multica v0.7.2 (`f05a525ac8e82f5e9169ad078e44f166fad6d5c8`); OpenCode 1.18.34,
+**Pins:** Multica v0.14.0 (`3d2dbf62ad2030b0617ce0db2ba1d88496f94e69`); OpenCode 1.18.34,
 1.18.35, 2.2.2, 2.2.5 (`images.txt`); ACP Go SDK 0.13.5; LiteLLM v1.104.0; Keycloak
 26.8.0; MCP Go SDK 1.8.0; go-oidc 3.21.0; Docker Engine 29.2.1 (runc, cgroup v2,
 `linux/arm64`; `amd64` unverified). Reproduce: `MULTICA_SOURCE=<checkout> VERIFY_CONTAINERS=1 VERIFY_SERVICE=1 VERIFY_OPENCODE=1 VERIFY_INFERENCE=1 VERIFY_IDENTITY=1 ./verify.sh`;

@@ -14,7 +14,7 @@ import (
 	"github.com/gently-whitesnow/multica-sandbox/internal/repo"
 )
 
-// Text below mirrors Multica v0.7.2 (multica.UpstreamRevision)
+// Text below mirrors Multica v0.7.2
 // server/internal/daemon/prompt.go (buildPromptBody, buildCommentPrompt) and
 // execenv/{runtime_config_sections,reply_instructions,issue_state_instructions}.go,
 // reduced to the issue workflow this adapter supports. Re-check on upgrades.

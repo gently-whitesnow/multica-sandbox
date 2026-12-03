@@ -22,7 +22,7 @@ import (
 type authorityRequest func(method, path, body string, want int) string
 
 // Authorization belongs to Multica: the relay preserves the native task actor and
-// its runtime owner's workspace role, including admin authority when configured.
+// its runtime owner's role. Multica decides which routes require a human.
 func taskAuthority(t *testing.T, api *multica.Client, rt multica.Runtime) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -56,11 +56,16 @@ func taskAuthority(t *testing.T, api *multica.Client, rt multica.Runtime) {
 		return nativeAuthorityRequest(t, ctx, proxy.URL, opaque, method, path, body, want)
 	}
 	workspacePath := "/api/workspaces/" + workspace
-	request("PATCH", workspacePath, `{"name":"Native admin fixture"}`, 200)
+	change := `{"name":"Native admin fixture"}`
+	direct := nativeAuthorityRequest(t, ctx, origin, raw, "PATCH", workspacePath, change, 403)
+	if got := request("PATCH", workspacePath, change, 403); got != direct {
+		t.Fatal("relay changed Multica's human-only workspace settings response")
+	}
+	nativeAuthorityRequest(t, ctx, origin, token(t), "PATCH", workspacePath, change, 200)
 	sql(t, fmt.Sprintf("UPDATE member SET role='member' WHERE workspace_id='%s' AND user_id='%s';", workspace, user))
 	request("PATCH", workspacePath, `{"name":"must not change"}`, 403)
 	if got := sql(t, fmt.Sprintf("SELECT name FROM workspace WHERE id='%s';", workspace)); got != "Native admin fixture" {
-		t.Fatal("upstream member role did not protect workspace settings")
+		t.Fatal("a task token changed workspace settings")
 	}
 	nativeProjectWorkflow(t, request)
 	sql(t, fmt.Sprintf("UPDATE member SET role='admin' WHERE workspace_id='%s' AND user_id='%s';", workspace, user))
@@ -71,7 +76,7 @@ func taskAuthority(t *testing.T, api *multica.Client, rt multica.Runtime) {
 	if err = api.Complete(ctx, id, execution.Result{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("native admin/member authorization, project/workflow writes, agent actor, upstream denials and ended grant verified")
+	t.Log("verified human-only workspace settings, agent project/workflow writes, attribution, and revoked grants")
 }
 
 func nativeAuthorityRequest(t *testing.T, ctx context.Context, base, credential, method, path, body string, want int) string {

@@ -71,7 +71,7 @@ func workflowCLI(t *testing.T, api *multica.Client, rt multica.Runtime) {
 	if err = api.Complete(ctx, id, execution.Result{}); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("real CLI created/read/updated workflow, set handoff and switched project on pinned v0.7.2 through task relay")
+	t.Log("real CLI created/read/updated workflow, set handoff and switched project on the pinned release through task relay")
 }
 
 func verifyWorkflowCLI(t *testing.T, home string, run func(...string) string) {
