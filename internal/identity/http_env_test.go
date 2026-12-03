@@ -41,7 +41,7 @@ func TestHTTPIdentityIsOptionalForAgentWithoutIAMEnvironment(t *testing.T) {
 	if _, err = service.AcquireForHTTP(context.Background(), ref(config), agentEnv{EnvClientID: "client-a"}, "control"); err != ErrDenied || fixture.gotSecret != "" {
 		t.Fatal("partial IAM pair must fail instead of silently hiding the helper")
 	}
-	if _, err = service.AcquireForMCP(context.Background(), ref(config), nil, "https://tools.example/mcp"); err != ErrDenied || fixture.gotSecret != "" {
+	if _, err = service.AcquireForMCP(context.Background(), ref(config), nil, "https://tools.example/mcp", ""); err != ErrDenied || fixture.gotSecret != "" {
 		t.Fatal("explicit IAM MCP must still refuse missing credentials")
 	}
 	if _, err = service.AcquireForHTTP(context.Background(), ref(config), agentEnv{EnvClientID: "client-a", EnvClientSecret: "env-secret"}, "control"); err != nil || fixture.gotSecret != "env-secret" {

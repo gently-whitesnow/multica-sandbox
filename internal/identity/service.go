@@ -94,7 +94,7 @@ func (s *Service) Resolve(ctx context.Context, r Ref, env Env) (Credentials, err
 				return Credentials{}, ErrDenied
 			}
 			s.debug.printf("identity source=agent_env agent=%s workspace=%s client=%s", r.AgentID, r.WorkspaceID, id)
-			return Credentials{ClientID: id, secret: secret}, nil
+			return Credentials{ClientID: id, secret: secret, fromAgentEnv: true}, nil
 		}
 	}
 	if s.resolver == nil {

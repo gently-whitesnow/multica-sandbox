@@ -26,7 +26,7 @@ type stubIssuer struct {
 	ttl time.Duration
 }
 
-func (s *stubIssuer) AcquireForMCP(_ context.Context, _ identity.Ref, env identity.Env, _ string) (identity.AccessToken, error) {
+func (s *stubIssuer) AcquireForMCP(_ context.Context, _ identity.Ref, env identity.Env, _, _ string) (identity.AccessToken, error) {
 	s.calls++
 	s.env = env
 	if s.calls == s.denyAt {

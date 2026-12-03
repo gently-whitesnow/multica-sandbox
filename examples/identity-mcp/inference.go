@@ -35,7 +35,7 @@ var inferenceWorkspaces = [2]string{"10000000-0000-4000-8000-000000000001", "100
 // noMCP is the identity issuer for inference-only attempts; no MCP is selected.
 type noMCP struct{}
 
-func (noMCP) AcquireForMCP(context.Context, identity.Ref, identity.Env, string) (identity.AccessToken, error) {
+func (noMCP) AcquireForMCP(context.Context, identity.Ref, identity.Env, string, string) (identity.AccessToken, error) {
 	return identity.AccessToken{}, identity.ErrDenied
 }
 
