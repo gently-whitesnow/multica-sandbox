@@ -1,13 +1,17 @@
 package k8s
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clienttest "k8s.io/client-go/testing"
 )
 
 func TestReconcileDeletesLateProvisionalClaim(t *testing.T) {
@@ -88,6 +92,65 @@ func TestReconcileRetiresPredecessorAfterCandidatePromotion(t *testing.T) {
 	checkOK(t, f.Reconcile(t.Context()))
 	assertSuperseded(t, f, old)
 	resumeOriginal(t, f, candidate)
+}
+
+func TestReconcileRetriesLatePromotionConflict(t *testing.T) {
+	f := newFixture(t)
+	s, err := f.acquire(t.Context(), "previous", issueWorkdir)
+	old := must(t, s, err)
+	checkOK(t, f.release(t.Context(), old, "previous", "candidate"))
+	s, err = f.createSession(t.Context(), "candidate", old.key, issueWorkdir, 2, true)
+	candidate := must(t, s, err)
+
+	deleted := observeGC(t, f, func(p *v1.PersistentVolumeClaim) error {
+		if p.Name != candidate.name || !provisional(p) || p.Annotations[activeKey] != "candidate" {
+			t.Fatalf("unexpected candidate deletion: %v", p)
+		}
+		// The previous leader's confirmation arrives after List, just
+		// before the API server checks the DELETE preconditions.
+		delete(p.Annotations, provisionalKey)
+		p.Annotations[lastNodeKey] = "new-node"
+		return conflictAfterClaimUpdate(t, f, p)
+	})
+	checkOK(t, f.Reconcile(t.Context()))
+	if want := []string{candidate.name}; !reflect.DeepEqual(*deleted, want) {
+		t.Fatalf("Reconcile attempted deletes %v, want %v", *deleted, want)
+	}
+	assertSuperseded(t, f, old)
+	if p := f.pvc(t.Context(), candidate.name); p.Annotations[activeKey] != "" || provisional(p) {
+		t.Fatalf("candidate still reserved after reconciliation: %v", p.Annotations)
+	}
+	resumeOriginal(t, f, candidate)
+}
+
+func TestReconcileRetriesReservationUpdateConflict(t *testing.T) {
+	f := newFixture(t)
+	s, err := f.acquire(t.Context(), "previous", issueWorkdir)
+	old := must(t, s, err)
+	conflicted := false
+	f.coreFake.PrependReactor("update", "persistentvolumeclaims", func(a clienttest.Action) (bool, runtime.Object, error) {
+		if conflicted {
+			return false, nil, nil
+		}
+		p, err := f.objects.Get(a.GetResource(), a.GetNamespace(), old.name)
+		current := must(t, p, err).(*v1.PersistentVolumeClaim)
+		current.Annotations[lastNodeKey] = "late-update"
+		conflicted = true
+		return true, nil, conflictAfterClaimUpdate(t, f, current)
+	})
+	checkOK(t, f.Reconcile(t.Context()))
+	if p := f.pvc(t.Context(), old.name); !conflicted || p.Annotations[activeKey] != "" || p.Annotations[lastNodeKey] != "late-update" {
+		t.Fatalf("Reconcile did not clear the reservation at its latest version: %v", p.Annotations)
+	}
+	resumeOriginal(t, f, old)
+}
+
+func conflictAfterClaimUpdate(t *testing.T, f *fixture, p *v1.PersistentVolumeClaim) error {
+	t.Helper()
+	p.ResourceVersion = f.nextVersion()
+	resource := v1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
+	checkOK(t, f.objects.Update(resource, p, p.Namespace))
+	return apierrors.NewConflict(resource.GroupResource(), p.Name, errors.New("PVC updated by previous leader"))
 }
 
 func resumeOriginal(t *testing.T, f *fixture, s session) {

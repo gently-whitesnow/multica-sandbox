@@ -21,6 +21,12 @@ type Retention struct {
 }
 
 func (b *Backend) Reconcile(ctx context.Context) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		return b.reconcileOnce(ctx)
+	})
+}
+
+func (b *Backend) reconcileOnce(ctx context.Context) error {
 	owned, err := b.sandboxAPI().List(ctx, matching(ownerLabel, b.config.Owner, "", ""))
 	if err != nil {
 		return err
@@ -37,39 +43,44 @@ func (b *Backend) Reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Resolve candidate deletions before clearing the predecessor's reservation.
+	// A late promotion conflicts with deletion and forces a fresh snapshot.
+	if err := b.reconcileProvisional(ctx, claims.Items); err != nil {
+		return err
+	}
 	for _, p := range claims.Items {
-		if b.ownsClaim(&p) && p.Annotations[replacementKey] != "" {
+		if b.ownsClaim(&p) && !provisional(&p) && p.DeletionTimestamp == nil && p.Annotations[replacementKey] != "" {
 			if err := b.reconcileReplacement(ctx, &p, claims.Items); err != nil {
 				return err
 			}
 		}
 	}
-	return b.reconcileClaims(ctx, claims.Items)
+	for _, p := range claims.Items {
+		if b.ownsClaim(&p) && !provisional(&p) && p.DeletionTimestamp == nil && p.Annotations[activeKey] != "" {
+			if err := b.clearActive(ctx, &p); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-func (b *Backend) reconcileClaims(ctx context.Context, claims []v1.PersistentVolumeClaim) error {
+func (b *Backend) reconcileProvisional(ctx context.Context, claims []v1.PersistentVolumeClaim) error {
 	var live map[string]claimReferences
 	for i := range claims {
 		p := &claims[i]
-		if !b.ownsClaim(p) || p.DeletionTimestamp != nil {
+		if !b.ownsClaim(p) || !provisional(p) || p.DeletionTimestamp != nil {
 			continue
 		}
-		if provisional(p) {
-			if live == nil {
-				var err error
-				live, err = b.liveClaims(ctx)
-				if err != nil {
-					return err
-				}
+		if live == nil {
+			var err error
+			live, err = b.liveClaims(ctx)
+			if err != nil {
+				return err
 			}
-			if _, referenced := live[p.Name]; !referenced {
-				err := b.deleteClaim(ctx, p)
-				if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-					return err
-				}
-			}
-		} else if p.Annotations[activeKey] != "" {
-			if err := b.reconcileClaim(ctx, p); err != nil {
+		}
+		if _, referenced := live[p.Name]; !referenced {
+			if err := b.deleteClaim(ctx, p); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
 		}
@@ -80,23 +91,6 @@ func (b *Backend) reconcileClaims(ctx context.Context, claims []v1.PersistentVol
 func (b *Backend) deleteClaim(ctx context.Context, p *v1.PersistentVolumeClaim) error {
 	return b.pvcs().Delete(ctx, p.Name, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &p.UID, ResourceVersion: &p.ResourceVersion},
-	})
-}
-
-func (b *Backend) reconcileClaim(ctx context.Context, snapshot *v1.PersistentVolumeClaim) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		p, err := b.pvcs().Get(ctx, snapshot.Name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if p.UID != snapshot.UID || !b.ownsClaim(p) || p.DeletionTimestamp != nil ||
-			p.Annotations[activeKey] != snapshot.Annotations[activeKey] {
-			return nil
-		}
-		return b.clearActive(ctx, p)
 	})
 }
 

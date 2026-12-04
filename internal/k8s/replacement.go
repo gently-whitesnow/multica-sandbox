@@ -72,14 +72,18 @@ func (b *Backend) finishReplacement(ctx context.Context, old session, attempt st
 			p.Annotations[replacementKey] != attempt || p.Annotations[activeKey] != "" {
 			return fmt.Errorf("session PVC changed during replacement")
 		}
-		delete(p.Annotations, replacementKey)
-		if promote {
-			p.Annotations[supersededKey] = b.stamp()
-			p.Annotations[lastUsedKey] = p.Annotations[supersededKey]
-		}
-		_, err = b.pvcs().Update(ctx, p, metav1.UpdateOptions{})
-		return err
+		return b.updateReplacement(ctx, p, promote)
 	})
+}
+
+func (b *Backend) updateReplacement(ctx context.Context, p *v1.PersistentVolumeClaim, promote bool) error {
+	delete(p.Annotations, replacementKey)
+	if promote {
+		p.Annotations[supersededKey] = b.stamp()
+		p.Annotations[lastUsedKey] = p.Annotations[supersededKey]
+	}
+	_, err := b.pvcs().Update(ctx, p, metav1.UpdateOptions{})
+	return err
 }
 
 func (b *Backend) discardCandidate(ctx context.Context, s session, attempt string) error {
@@ -108,13 +112,16 @@ func (b *Backend) discardCandidate(ctx context.Context, s session, attempt strin
 // A reservation may outlive candidate promotion if the leader stopped before
 // retiring its predecessor. Finish that commit before clearing active attempts.
 func (b *Backend) reconcileReplacement(ctx context.Context, old *v1.PersistentVolumeClaim, claims []v1.PersistentVolumeClaim) error {
+	if old.Annotations[activeKey] != "" {
+		return fmt.Errorf("session PVC has an active attempt during replacement")
+	}
 	attempt := old.Annotations[replacementKey]
 	for i := range claims {
 		p := &claims[i]
 		if p.UID != old.UID && p.Labels[sessionLabel] == old.Labels[sessionLabel] &&
 			p.Annotations[activeKey] == attempt && b.ownsClaim(p) && !provisional(p) && p.DeletionTimestamp == nil {
-			return b.finishReplacement(ctx, sessionFrom(old, true), attempt, true)
+			return b.updateReplacement(ctx, old, true)
 		}
 	}
-	return b.finishReplacement(ctx, sessionFrom(old, true), attempt, false)
+	return b.updateReplacement(ctx, old, false)
 }
