@@ -38,7 +38,12 @@ An MCP receives identity only when its saved Authorization header is exactly
 manufacture IAM selection. Unknown or mixed IAM templates fail safely. Additional
 ordinary headers may coexist. Static headers and `{env:NAME}` retain their own
 credential modes; IAM bootstrap credentials cannot be used as header variables.
-Remove the identity `mcp` and `mcp_anonymous` URL lists and implicit URL matching.
+The identity `mcp` and `mcp_anonymous` URL lists and implicit URL matching are removed.
+An operator can opt into `mcp_recipients` to restrict explicit managed authorization
+to exact workspace, agent and URL triples. The controller checks the selected
+tuple before issuance, renewal and relay delivery. An empty list denies all
+managed MCPs. Omitting the field preserves existing selection. Static and
+anonymous traffic does not use the list.
 
 A remote entry with the literal IAM header may include `"iam":{"scope":"docs:read"}`.
 The controller passes this single scope string to the OAuth token endpoint at
@@ -60,8 +65,9 @@ of agent identity or selected MCP paths. No redirect or direct proxy fallback.
 ## Consequences
 
 The existing Multica MCP header form selects identity and displays that choice.
-New agents need only Environment credentials and MCP assignment, without a
-controller UUID binding or per-endpoint recipient rollout. Changes apply on the
+New agents normally need only Environment credentials and MCP assignment. When
+an operator configures recipient policy, managed authorization also needs a
+matching tuple. Changes apply on the
 next attempt; active attempts retain their claim snapshot. No new UI, token
 broker, profile database or queue is introduced.
 
