@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/iotest"
 )
@@ -67,16 +68,66 @@ func TestInstallToolsRejectsInvalidDestination(t *testing.T) {
 	}
 }
 
+func TestInstallRejectsSymlinkedDirectories(t *testing.T) {
+	for _, name := range []string{"helper", "bin"} {
+		t.Run(name, func(t *testing.T) {
+			dest, external := t.TempDir(), t.TempDir()
+			link := filepath.Join(dest, name)
+			if err := os.Symlink(external, link); err != nil {
+				t.Fatal(err)
+			}
+			assertInstallRejectsDirectory(t, dest, name)
+			entries, err := os.ReadDir(external)
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("install changed the external directory: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestInstallRejectsInRootSymlinkAndFile(t *testing.T) {
+	dest := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dest, "other"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other", filepath.Join(dest, "helper")); err != nil {
+		t.Fatal(err)
+	}
+	assertInstallRejectsDirectory(t, dest, "helper")
+
+	if err := os.Remove(filepath.Join(dest, "helper")); err != nil {
+		t.Fatal(err)
+	}
+	writeBinary(t, filepath.Join(dest, "bin"), "not a directory")
+	assertInstallRejectsDirectory(t, dest, "bin")
+}
+
+func assertInstallRejectsDirectory(t *testing.T, dest, name string) {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "source")
+	writeBinary(t, source, "payload")
+	want := "install requires a real directory at " + name
+	if err := installTools(dest, source, source); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("install accepted a non-directory at %s: %v", name, err)
+	}
+}
+
 func TestInstallBinaryKeepsTargetOnReadFailure(t *testing.T) {
-	target := filepath.Join(t.TempDir(), "bin", "multica")
+	dest := t.TempDir()
+	target := filepath.Join(dest, "bin", "multica")
 	if err := os.Mkdir(filepath.Dir(target), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(target, []byte("previous"), 0555); err != nil {
 		t.Fatal(err)
 	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
 	readErr := errors.New("source read failed")
-	if err := installBinary(iotest.ErrReader(readErr), target); !errors.Is(err, readErr) {
+	if err := installBinary(root, iotest.ErrReader(readErr), "bin/multica"); !errors.Is(err, readErr) {
 		t.Fatalf("install returned %v", err)
 	}
 	checkInstalledBinary(t, target, "previous")

@@ -17,6 +17,7 @@ import (
 )
 
 type workloadsFactory interface {
+	supportsLoopbackForward() bool
 	openCodeWorkloads(context.Context, Config, string, issueStatus) (agentWorkloads, error)
 }
 
@@ -36,7 +37,18 @@ type agentWorkloads interface {
 	claimPolicy() (claimAdmission, error)
 }
 
+// The pinned Multica checkout command calls the daemon on loopback.
+func validateLoopbackRelays(c *OpenCodeConfig, factory workloadsFactory) error {
+	if (c.GitRelay != nil || c.ForgeRelay != nil) && !factory.supportsLoopbackForward() {
+		return fmt.Errorf("git_relay and forge_relay require a backend with loopback forwarding")
+	}
+	return nil
+}
+
 func openCodeAdapter(ctx context.Context, c Config, stateDir string, api *multica.Client, factory workloadsFactory) (*opencode.Adapter, agentWorkloads, error) {
+	if err := validateLoopbackRelays(c.OpenCode, factory); err != nil {
+		return nil, nil, err
+	}
 	log := c.logger()
 	if err := c.OpenCode.validateCompaction(); err != nil {
 		return nil, nil, err

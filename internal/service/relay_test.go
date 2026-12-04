@@ -36,6 +36,31 @@ func TestRepositoryCheckoutRequiresHelperAndRelays(t *testing.T) {
 	}
 }
 
+type runtimeWithoutLoopback struct{ runtimeBackend }
+
+func (runtimeWithoutLoopback) supportsLoopbackForward() bool { return false }
+
+func TestRepositoryRelaysRequireLoopbackForwarding(t *testing.T) {
+	git := &RelayConfig{URL: "http://git-relay:8093"}
+	forge := &RelayConfig{URL: "https://forge-relay:8094"}
+	for name, config := range map[string]OpenCodeConfig{
+		"git":   {GitRelay: git},
+		"forge": {ForgeRelay: forge},
+		"both":  {GitRelay: git, ForgeRelay: forge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateLoopbackRelays(&config, dockerRuntime{}); err != nil {
+				t.Fatalf("Docker failed the loopback capability check: %v", err)
+			}
+			// The unsupported backend has no workload factory to invoke at startup.
+			_, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &config}, t.TempDir(), nil, runtimeWithoutLoopback{})
+			if err == nil || !strings.Contains(err.Error(), "require a backend with loopback forwarding") {
+				t.Fatalf("unexpected adapter startup error: %v", err)
+			}
+		})
+	}
+}
+
 func TestSessionsRequireHelperAndBounds(t *testing.T) {
 	helper := "example.invalid/helper@sha256:" + strings.Repeat("a", 64)
 	for name, c := range map[string]OpenCodeConfig{

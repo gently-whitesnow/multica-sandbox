@@ -31,6 +31,8 @@ func (dockerRuntime) scopeID(ctx context.Context) (string, error) {
 
 func (d dockerRuntime) probeBackend() execution.Backend { return d.Backend }
 
+func (dockerRuntime) supportsLoopbackForward() bool { return true }
+
 type dockerWorkloads struct {
 	*docker.Projected
 	config Config

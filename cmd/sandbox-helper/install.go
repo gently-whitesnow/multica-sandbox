@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
@@ -33,26 +34,60 @@ func installTools(dest, helperPath, cliPath string) error {
 	if err = os.MkdirAll(dest, 0755); err != nil {
 		return err
 	}
-	if err = installBinary(helper, filepath.Join(dest, "helper", "sandbox-helper")); err != nil {
-		return err
-	}
-	return installBinary(cli, filepath.Join(dest, "bin", "multica"))
-}
-
-func installBinary(source io.Reader, target string) error {
-	dir := filepath.Dir(target)
-	if err := os.Mkdir(dir, 0755); err == nil {
-		if err = os.Chmod(dir, 0755); err != nil {
-			return err
-		}
-	} else if !os.IsExist(err) {
-		return err
-	}
-	file, err := os.CreateTemp(dir, ".install-*")
+	root, err := os.OpenRoot(dest)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer root.Close()
+	for _, dir := range []string{"helper", "bin"} {
+		if err = prepareInstallDir(root, dir); err != nil {
+			return err
+		}
+	}
+	if err = installBinary(root, helper, "helper/sandbox-helper"); err != nil {
+		return err
+	}
+	return installBinary(root, cli, "bin/multica")
+}
+
+func prepareInstallDir(root *os.Root, name string) error {
+	mkdirErr := root.Mkdir(name, 0755)
+	if mkdirErr != nil && !os.IsExist(mkdirErr) {
+		return mkdirErr
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("install requires a real directory at %s", name)
+	}
+	if mkdirErr != nil {
+		return nil
+	}
+	// Set the exact mode through a descriptor to avoid a path-based chmod race.
+	dir, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	opened, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return fmt.Errorf("install directory %s changed while opening", name)
+	}
+	return dir.Chmod(0755)
+}
+
+func installBinary(root *os.Root, source io.Reader, target string) error {
+	temp := filepath.Join(filepath.Dir(target), ".install-"+rand.Text())
+	file, err := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(temp)
 	defer file.Close()
 	if _, err = io.Copy(file, source); err != nil {
 		return err
@@ -63,5 +98,5 @@ func installBinary(source io.Reader, target string) error {
 	if err = file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), target)
+	return root.Rename(temp, target)
 }
