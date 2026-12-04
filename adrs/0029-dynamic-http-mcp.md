@@ -45,7 +45,8 @@ alias avoids selecting an isolated control-network endpoint by DNS.
 Identity is selected explicitly with `Authorization: Bearer {iam:access_token}`
 in native MCP headers (ADR 0030). Other anonymous URLs and user-header connections
 receive no managed JWT. All use the configured proxy; the identity marker does
-not change network reachability. Deployment recipient URL lists are removed.
+not change network reachability. Operators can limit managed bearer recipients
+with the optional exact policy described in ADR 0030.
 
 Public/static-header failures retain status while withholding upstream error
 bodies, headers, trailers and redirect locations. Revocation cancels streams and

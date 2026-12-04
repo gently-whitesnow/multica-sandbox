@@ -14,11 +14,12 @@ type Service struct {
 	server   string
 	agentEnv bool
 	// resolver is nil when only the agent env supplies credentials.
-	resolver  Resolver
-	issuer    *issuer
-	allowHTTP bool
-	http      map[string]HTTPService
-	debug     Debug
+	resolver      Resolver
+	issuer        *issuer
+	allowHTTP     bool
+	mcpRecipients map[MCPRecipient]struct{}
+	http          map[string]HTTPService
+	debug         Debug
 }
 
 func New(c Config, server string) (*Service, error) {
@@ -46,6 +47,9 @@ func New(c Config, server string) (*Service, error) {
 		if s.resolver, err = s.static(c.Bindings); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.configureMCPRecipients(c.MCPRecipients); err != nil {
+		return nil, err
 	}
 	if err := s.configureHTTP(c.HTTPServices, c.AllowHTTP); err != nil {
 		return nil, err

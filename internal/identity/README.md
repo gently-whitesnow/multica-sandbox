@@ -97,10 +97,17 @@ static and external sources do not silently fall back to one another.
 
 An MCP explicitly selects identity through its ordinary native Multica header:
 `Authorization: Bearer {iam:access_token}`. The adapter recognizes this directive,
-then calls `AcquireForMCP`; identity policy keeps no endpoint list. The template
+then calls `AcquireForMCP`. The template
 is not sent upstream or exposed as a real JWT in the attempt. Anonymous and
 ordinary user-header connections never trigger identity issuance. Deployment
 proxy/network policy owns reachability independently of the selected auth mode.
+
+Set `mcp_recipients` in the controller-owned identity file to restrict managed
+MCPs. Each entry names a `workspace_id`, `agent_id`, and exact absolute `url`
+without query or fragment. The controller checks the tuple before acquiring,
+renewing, or forwarding a bearer. An empty list denies all managed MCPs.
+Omission preserves the existing selection behavior. Anonymous and static-header
+MCPs retain the same egress and do not use this policy.
 
 `http_services` remains an operator-owned contract for non-MCP HTTP consumers.
 Services fix an origin and exact method/path routes, optionally a clean base path.
