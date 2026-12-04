@@ -12,6 +12,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
@@ -129,27 +130,41 @@ func pendingReason(p *v1.Pod) (string, bool) {
 }
 
 func schedulingStorageFailure(message string) bool {
-	msg := strings.ToLower(message)
-	if strings.Contains(msg, "insufficient ") || strings.Contains(msg, "too many pods") || strings.Contains(msg, "exceeded quota") {
+	msg, ok := strings.CutPrefix(strings.ToLower(message), "0/")
+	if !ok {
 		return false
 	}
-	if strings.Contains(msg, "node.kubernetes.io/unreachable") || strings.Contains(msg, "node.kubernetes.io/not-ready") ||
-		strings.Contains(msg, "node(s) were unschedulable") || strings.Contains(msg, "node.kubernetes.io/unschedulable") {
+	nodes, reasons, ok := strings.Cut(msg, " nodes are available: ")
+	remaining, err := strconv.Atoi(nodes)
+	if !ok || err != nil || remaining < 1 {
+		return false
+	}
+	// Preemption diagnostics describe a separate scheduling phase.
+	reasons, _, _ = strings.Cut(reasons, ". preemption:")
+	for entry := range strings.SplitSeq(strings.TrimSuffix(reasons, "."), ",") {
+		count, reason, _ := strings.Cut(strings.TrimSpace(entry), " ")
+		rejected, err := strconv.Atoi(count)
+		if err != nil || rejected < 1 || rejected > remaining || !storageSchedulingReason(reason) {
+			return false
+		}
+		remaining -= rejected
+	}
+	return remaining == 0
+}
+
+func storageSchedulingReason(reason string) bool {
+	switch reason {
+	case "node(s) didn't match persistentvolume's node affinity", "node(s) had volume node affinity conflict":
 		return true
 	}
-
-	// A volume affinity error must explain every rejected node. A partial
-	// mismatch leaves open the possibility that the node holding the PV is healthy.
-	nodes, reasons, ok := strings.Cut(msg, " nodes are available: ")
-	total, err := strconv.Atoi(strings.TrimPrefix(nodes, "0/"))
-	if !ok || !strings.HasPrefix(nodes, "0/") || err != nil || total < 1 {
+	taint, ok := strings.CutPrefix(reason, "node(s) had untolerated taint {")
+	if !ok {
 		return false
 	}
-	reasons, _, _ = strings.Cut(reasons, ". preemption:")
-	count, reason, _ := strings.Cut(reasons, " ")
-	rejected, err := strconv.Atoi(count)
-	return err == nil && rejected == total && !strings.Contains(reason, ",") &&
-		(strings.Contains(reason, "volume node affinity") || strings.Contains(reason, "persistentvolume's node affinity"))
+	taint, ok = strings.CutSuffix(taint, "}")
+	key, value, hasValue := strings.Cut(taint, ":")
+	return ok && hasValue && (key == "node.kubernetes.io/unreachable" || key == "node.kubernetes.io/not-ready") &&
+		len(validation.IsValidLabelValue(strings.TrimSpace(value))) == 0
 }
 
 func (r *run) waitPodExit(ctx context.Context) error {

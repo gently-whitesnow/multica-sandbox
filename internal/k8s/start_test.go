@@ -164,42 +164,58 @@ func TestUnconfirmedStartupTimeoutPreservesBoundDisk(t *testing.T) {
 	}
 }
 
-func TestUnschedulableRequiresVolumeOrNodeEvidence(t *testing.T) {
+const (
+	cordonedNodes            = "0/3 nodes are available: 3 node(s) were unschedulable."
+	cordonWithAffinity       = "0/3 nodes are available: 1 node(s) were unschedulable, 2 node(s) didn't match PersistentVolume's node affinity."
+	insufficientWithAffinity = "0/3 nodes are available: 1 Insufficient memory, 2 node(s) didn't match PersistentVolume's node affinity."
+	notReadyWithInsufficient = "0/3 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/not-ready: }, 1 Insufficient memory, 1 node(s) didn't match PersistentVolume's node affinity."
+)
+
+func TestSchedulingStorageFailure(t *testing.T) {
 	for message, want := range map[string]bool{
-		"0/2 nodes are available: 2 node(s) didn't match PersistentVolume's node affinity. preemption: 0/2 nodes are available.": true,
-		"0/3 nodes are available: 2 node(s) didn't match PersistentVolume's node affinity":                                       false,
-		"node(s) didn't match PersistentVolume's node affinity":                                                                  false,
-		"1 Too many pods, 2 node(s) had volume node affinity conflict":                                                           false,
-		"exceeded quota, node.kubernetes.io/unreachable":                                                                         false,
-		"1 Insufficient cpu, 2 node(s) were unschedulable":                                                                       false,
-		"node(s) were unschedulable":                                                                                             true,
-		"node(s) had untolerated taint node.kubernetes.io/not-ready":                                                             true,
-		"node(s) didn't match Pod's node affinity/selector":                                                                      false,
-		"pod has unbound immediate PersistentVolumeClaims":                                                                       false,
+		"0/3 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/unreachable: }, 2 node(s) didn't match PersistentVolume's node affinity.": true,
+		"0/3 nodes are available: 3 node(s) didn't match PersistentVolume's node affinity.":                                                                     true,
+		cordonedNodes:            false,
+		cordonWithAffinity:       false,
+		insufficientWithAffinity: false,
+		notReadyWithInsufficient: false,
+		"0/2 nodes are available: 2 node(s) didn't match PersistentVolume's node affinity. preemption: 0/2 nodes are available.":                          true,
+		"0/3 nodes are available: 3 node(s) had untolerated taint {node.kubernetes.io/not-ready: }.":                                                      true,
+		"0/3 nodes are available: 2 node(s) didn't match PersistentVolume's node affinity":                                                                false,
+		"0/3 nodes are available: 4 node(s) had volume node affinity conflict.":                                                                           false,
+		"0/3 nodes are available: 1 Too many pods, 2 node(s) had volume node affinity conflict.":                                                          false,
+		"0/3 nodes are available: 1 node(s) had untolerated taint {custom: node.kubernetes.io/unreachable}, 2 node(s) had volume node affinity conflict.": false,
+		"0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector.":                                                                   false,
+		"0/3 nodes are available: 3 node(s) had untolerated taint(s).":                                                                                    false,
 	} {
-		p := &v1.Pod{Status: v1.PodStatus{Conditions: []v1.PodCondition{{
-			Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable, Message: message,
-		}}}}
-		if _, storage := pendingReason(p); storage != want {
-			t.Errorf("storage evidence for %q = %t, want %t", message, storage, want)
+		if got := schedulingStorageFailure(message); got != want {
+			t.Errorf("storage evidence for %q = %t, want %t", message, got, want)
 		}
 	}
 }
 
-func TestMixedSchedulingFailurePreservesBoundDisk(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFixture(t)
-		old := seedSession(t, f, issueWorkdir, "seed", true)
-		f.beforePod = func(p *v1.Pod) {
-			p.Status = v1.PodStatus{Phase: v1.PodPending, Conditions: []v1.PodCondition{{
-				Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable,
-				Message: "0/3 nodes are available: 1 Insufficient memory, 2 node(s) didn't match PersistentVolume's node affinity",
-			}}}
-		}
-		_, err := f.Start(t.Context(), "attempt", issueWorkdir)
-		requireTransient(t, err)
-		assertWorkdirPreserved(t, f, old)
-	})
+func TestAmbiguousSchedulingFailurePreservesBoundDisk(t *testing.T) {
+	for name, message := range map[string]string{
+		"cordon":                      cordonedNodes,
+		"cordon with volume affinity": cordonWithAffinity,
+		"insufficient memory with volume affinity": insufficientWithAffinity,
+		"not ready with insufficient memory":       notReadyWithInsufficient,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				old := seedSession(t, f, issueWorkdir, "seed", true)
+				f.beforePod = func(p *v1.Pod) {
+					p.Status = v1.PodStatus{Phase: v1.PodPending, Conditions: []v1.PodCondition{{
+						Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable, Message: message,
+					}}}
+				}
+				_, err := f.Start(t.Context(), "attempt", issueWorkdir)
+				requireTransient(t, err)
+				assertWorkdirPreserved(t, f, old)
+			})
+		})
+	}
 }
 
 func TestWorkdirListDeadlinePreservesBoundDisk(t *testing.T) {
