@@ -1,6 +1,6 @@
 name: Images
-# Publishes the controller, the attempt helper (ADR 0015) and the multica CLI artifact
-# at multica.UpstreamRevision or an explicit compatible CLI commit (ADR 0014). Manual
+# Publishes the controller, attempt helper, multica CLI artifact and tools publisher.
+# The CLI uses multica.UpstreamRevision or an explicit compatible commit (ADR 0014). Manual
 # only: run it for the commit a deployment needs and pin the digests from the summary.
 # Each image also leaves a release-<image>-<os>-<arch> artifact; deploy.yml (ADR 0031)
 # rolls out the controller digest recorded for its commit. Images are tagged with the
@@ -34,6 +34,9 @@ jobs:
             target: helper
           - image: multica-sandbox-multica-cli
             file: deploy/multica-cli.Dockerfile
+            upstream: true
+          - image: multica-sandbox-tools
+            file: deploy/tools.Dockerfile
             upstream: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

@@ -79,7 +79,8 @@ Verification flags (Docker required for container/integration suites; keep fixtu
 - `scripts/e2e.sh`: end-to-end lab (real inference requires explicit local subscription login; never copy account data into docs or reports).
 
 CI is paused; run verification locally and do not re-enable CI without an explicit request.
-`images.yml` (manual) publishes controller, helper and CLI images for one platform;
+`images.yml` (manual) publishes the controller, helper, CLI and tools publisher
+images for one platform.
 `deploy.yml` rolls out the controller. Before starting an issue, inspect its ADRs and
 existing branches/PRs. Leave a concise handoff (commit, verified result, next action,
 blocker) when interrupted.

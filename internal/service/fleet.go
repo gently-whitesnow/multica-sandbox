@@ -12,7 +12,6 @@ import (
 	"github.com/gently-whitesnow/multica-sandbox/internal/controller"
 	"github.com/gently-whitesnow/multica-sandbox/internal/metrics"
 	"github.com/gently-whitesnow/multica-sandbox/internal/multica"
-	"github.com/gently-whitesnow/multica-sandbox/internal/pool"
 )
 
 type fleetAPI interface {
@@ -46,16 +45,7 @@ type fleet struct {
 	// done is unbuffered: each attempt sends once, and serve receives every active
 	// attempt, also on shutdown.
 	done chan completion
-	// admit, when set, defers claims while the attempt pool is under memory pressure;
-	// paused records the state so changes are logged once, refused the last refusal
-	// and reason its bounded cause.
-	admit                 func() (bool, string, string)
-	paused                bool
-	refused, pauseStarted time.Time
-	pauseReason           string
-	reason                string
-	clock                 func() time.Time
-	autoAdmission         *pool.AutoAdmission
+	claimAdmission
 	// wake carries daemon WebSocket hints and connection changes from listen; runtimes
 	// hands it the ready set, published the last set handed over.
 	wake      chan wakeEvent
@@ -85,31 +75,21 @@ type wakeEvent struct {
 	err       error
 }
 
-// admissionCooldown keeps claims paused until the pool has been calm this long: under
-// load the working set hovers at memory.high and single readings flap.
-const admissionCooldown = 15 * time.Second
-
 func newFleetState(api fleetAPI, daemon, dir string, log *slog.Logger, known map[string]string) *fleet {
 	return &fleet{api: api, daemon: daemon, dir: dir, log: log, known: known, ready: map[string]string{}, served: map[string]bool{},
-		active: map[string]running{}, perRuntime: map[string]int{}, done: make(chan completion), clock: time.Now,
+		active: map[string]running{}, perRuntime: map[string]int{}, done: make(chan completion), claimAdmission: claimAdmission{clock: time.Now},
 		wake: make(chan wakeEvent, 64), runtimes: make(chan []string, 1)}
 }
 
-func serveFleet(ctx context.Context, c Config, dir string, api fleetAPI, p *controller.Probe, admit func() (bool, string, string)) error {
+func serveFleet(ctx context.Context, c Config, dir string, api fleetAPI, p *controller.Probe, policy func() (claimAdmission, error)) error {
 	known, err := readRegistry(dir)
 	if err != nil {
 		return err
 	}
 	f := newFleetState(api, c.Daemon, dir, c.logger(), known)
-	f.admit, f.metrics, f.drain = admit, c.metrics, c.Drain
-	if c.OpenCode != nil && c.OpenCode.Pool != nil && c.OpenCode.Pool.AutoAdmission {
-		pc := c.OpenCode.Pool
-		workingSet := pc.MaxWorkingSet
-		if workingSet == 0 {
-			workingSet = pool.DefaultMaxWorkingSet
-		}
-		f.autoAdmission = &pool.AutoAdmission{Pool: &pool.Pool{Dir: pc.CgroupDir, MaxPressure: pool.DefaultMaxPressure, MaxWorkingSet: workingSet}, DiskPath: pc.DiskPath}
-		if f.autoAdmission.AttemptMax, err = attemptCeiling(pc, f.autoAdmission.Pool); err != nil {
+	f.metrics, f.drain = c.metrics, c.Drain
+	if policy != nil {
+		if f.claimAdmission, err = policy(); err != nil {
 			return err
 		}
 	}
@@ -268,47 +248,6 @@ func (f *fleet) stop(err error) {
 	}
 	f.stopping = errors.Join(f.stopping, err)
 	f.log.Error("claims stopped: the controller restarts once running attempts finish", "active", len(f.active), "error", err.Error())
-}
-
-// admitted asks the pool before each claim; tasks wait in the Multica queue meanwhile.
-func (f *fleet) admitted() bool {
-	if f.admit == nil {
-		return true
-	}
-	ok, reason, status := f.admit()
-	now := f.clock()
-	if ok && f.autoAdmission != nil {
-		ok, reason, status = f.autoAdmission.Admit(len(f.active), now)
-	}
-	// Warmup paces starts: it neither pauses claims nor restarts the cooldown.
-	if !ok && reason != pool.RefusalWarmup {
-		f.refused, f.reason = now, reason
-	}
-	calm := now.Sub(f.refused) >= admissionCooldown
-	switch {
-	case calm && f.paused:
-		duration := now.Sub(f.pauseStarted)
-		f.metrics.PauseEnded(f.pauseReason, duration)
-		f.log.Info("claims resumed", "pool", status, "reason", f.pauseReason, "pause_seconds", duration.Seconds(), "active", len(f.active))
-	case !calm && !f.paused:
-		f.startPause(now, reason, status)
-	}
-	f.paused = !calm
-	f.metrics.Paused(f.paused, f.reason)
-	return ok && calm
-}
-
-func (f *fleet) startPause(now time.Time, reason, status string) {
-	f.pauseStarted, f.pauseReason = now, reason
-	f.metrics.PauseStarted(reason)
-	attrs := []any{"pool", status, "reason", reason, "active", len(f.active)}
-	if reading := f.metrics.PoolSnapshot(); reading != nil && reason != pool.RefusalUnreadable {
-		attrs = append(attrs, "working_set_bytes", reading.Usage, "memory_high_bytes", reading.Limit, "memory_pressure_ratio", reading.Pressure)
-	}
-	if reason == pool.RefusalHeadroom && f.autoAdmission != nil {
-		attrs = append(attrs, "headroom_bytes", f.autoAdmission.Headroom, "estimate_bytes", f.autoAdmission.Estimate)
-	}
-	f.log.Warn("claims paused", attrs...)
 }
 
 // finish forgets a completed attempt.
