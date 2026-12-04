@@ -247,3 +247,82 @@ func TestManagedRecipientPolicyIsCheckedAtDelivery(t *testing.T) {
 		t.Fatal("relay allowed a cached bearer for an unlisted agent", err)
 	}
 }
+
+func TestCanonicalScopeRelayRejectsMismatchedScopeAndWithholdsRedirect(t *testing.T) {
+	const (
+		server = "https://tasks.example.test"
+		target = "http://stage.svc-metrics.tools.example.test:8080/mcp"
+		bearer = "fixture-canonical-bearer"
+	)
+	requests := make(chan string, 4)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.String() + " " + r.Header.Get("Authorization")
+		w.Header().Set("Location", "http://stage.svc-database.tools.example.test:8080/mcp")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		_, _ = io.WriteString(w, "redirect body must be withheld")
+	}))
+	defer proxy.Close()
+	proxyURL, err := ParseMCPPublicProxy(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := safeTask()
+	service, err := identity.New(identity.Config{
+		Version: 1, AgentEnv: true, AllowHTTP: true,
+		Issuer: identity.IssuerConfig{
+			URL: "https://issuer.example.test", TokenURL: "https://issuer.example.test/token",
+			JWKSURL: "https://issuer.example.test/keys",
+		},
+		MCPScopeRoute: &identity.MCPScopeRoute{
+			ScopePrefix: "svc-", URLTemplate: "http://stage.{scope}.tools.example.test:8080/mcp",
+		},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Adapter{Server: server, Issuer: service, MCPPublicProxy: proxyURL, Status: stubStatus{}}
+	connections := map[string]Remote{
+		"bound": {URL: target, identity: true, iamScope: "svc-metrics"},
+		"wrong": {URL: target, identity: true, iamScope: "svc-database"},
+	}
+	anonymous, public, err := a.mcpModes(connections)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := identity.NewAccessToken(bearer, time.Now().Add(time.Minute))
+	r := &running{
+		adapter: a, task: task, connections: connections, anonymous: anonymous, public: public,
+		tokens: map[string]identity.AccessToken{"bound": token, "wrong": token},
+	}
+	m := NewMCPRelay()
+	opaque, err := m.issue(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := relay.New(m, relay.Policy{Allow: MCPRelayPath, Limit: 1 << 20, Reserved: MCPReservedHeaders})
+	if err != nil {
+		t.Fatal(err)
+	}
+	front := httptest.NewServer(handler)
+	defer front.Close()
+
+	rejected := mcpRequest(t, "POST", front.URL+"/wrong", opaque)
+	rejected.Body.Close()
+	if rejected.StatusCode < 400 || len(requests) != 0 {
+		t.Fatal("a cached bearer escaped on a mismatched scope")
+	}
+
+	response := mcpRequest(t, "POST", front.URL+"/bound?tenant=caller", opaque)
+	body, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusBadGateway || response.Header.Get("Location") != "" ||
+		strings.Contains(string(body), bearer) || strings.Contains(string(body), "redirect body") {
+		t.Fatal("upstream redirect or credentials reached the caller")
+	}
+	if len(requests) != 1 || <-requests != target+" Bearer "+bearer {
+		t.Fatal("authorization was forwarded outside the exact canonical path")
+	}
+}

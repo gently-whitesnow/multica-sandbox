@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -171,5 +172,102 @@ func TestMCPRecipientsRequireTheirOwnAudience(t *testing.T) {
 	})
 	if _, err := New(config, identityTestServer); err != ErrDenied {
 		t.Fatal("duplicate tuple with different audience was accepted", err)
+	}
+}
+
+func TestCanonicalScopeRoutesUseOneEnvironmentAndAudience(t *testing.T) {
+	for _, route := range []struct{ template, target, other string }{
+		{"http://stage.{scope}.services.example.test:8080/mcp", "http://stage.svc-metrics.services.example.test:8080/mcp", "http://prod.svc-metrics.services.example.test:8080/mcp"},
+		{"http://prod.{scope}.services.example.test:8080/mcp", "http://prod.svc-metrics.services.example.test:8080/mcp", "http://stage.svc-metrics.services.example.test:8080/mcp"},
+	} {
+		fixture := newTokenFixture(t)
+		config := fixture.config(t)
+		config.AgentEnv = true
+		config.AllowHTTP = true
+		config.Issuer.Audience = "legacy"
+		config.MCPScopeRoute = &MCPScopeRoute{ScopePrefix: "svc-", URLTemplate: route.template}
+		service, err := New(config, identityTestServer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		env := agentEnv{EnvClientID: "client-a", EnvClientSecret: "fixture-secret"}
+		identity := ref(config)
+		for _, bad := range []struct{ url, scope string }{
+			{route.target, ""},
+			{route.target, "svc-"},
+			{route.target, "svc--metrics"},
+			{route.target, "svc-Metrics"},
+			{route.target, "svc-metrics.read"},
+			{route.target, "svc-metrics extra"},
+			{route.target, "svc-metrics:read"},
+			{route.target, "svc-metrics-"},
+			{route.other, "svc-metrics"},
+			{strings.Replace(route.target, "http://", "https://", 1), "svc-metrics"},
+			{strings.Replace(route.target, ":8080", ":08080", 1), "svc-metrics"},
+			{strings.Replace(route.target, ":8080", ":80", 1), "svc-metrics"},
+			{strings.Replace(route.target, "://", "://user@", 1), "svc-metrics"},
+			{strings.Replace(route.target, "/mcp", "/%6dcp", 1), "svc-metrics"},
+			{strings.Replace(route.target, "/mcp", "/MCP", 1), "svc-metrics"},
+			{route.target + "/", "svc-metrics"},
+			{route.target + "?", "svc-metrics"},
+			{route.target + "?target=elsewhere", "svc-metrics"},
+			{route.target + "#", "svc-metrics"},
+		} {
+			if service.AllowsScopedMCP(identity, bad.url, bad.scope) {
+				t.Fatalf("relay accepted invalid route: %+v", bad)
+			}
+			if _, err := service.AcquireForMCP(ctx, identity, env, bad.url, bad.scope); err != ErrDenied || fixture.gotSecret != "" {
+				t.Fatal("invalid route reached issuer", err)
+			}
+		}
+		if service.AllowsMCP(identity, route.target) {
+			t.Fatal("canonical mode cannot be checked without a scope")
+		}
+		for _, scope := range []string{"svc-metrics", "svc-database"} {
+			target := strings.Replace(route.template, "{scope}", scope, 1)
+			fixture.claims["aud"] = "legacy"
+			if _, err := service.AcquireForMCP(ctx, identity, env, target, scope); err != ErrDenied {
+				t.Fatal("accepted a token for the global audience", err)
+			}
+			fixture.claims["aud"] = scope
+			for range 2 {
+				if _, err := service.AcquireForMCP(ctx, identity, env, target, scope); err != nil || fixture.gotScope != scope {
+					t.Fatal("initial or refreshed exchange did not retain the route scope", err)
+				}
+			}
+			if !service.AllowsScopedMCP(identity, target, scope) {
+				t.Fatal("failed to deliver to canonical route")
+			}
+		}
+		fixture.claims["aud"] = "legacy"
+		if _, err := service.Acquire(ctx, identity, env); err != nil {
+			t.Fatal("general issuer audience was changed by the route", err)
+		}
+	}
+}
+
+func TestCanonicalScopeRouteConfigFailsClosed(t *testing.T) {
+	fixture := newTokenFixture(t)
+	config := fixture.config(t)
+	for _, template := range []string{
+		"https://edge.example.test/{scope}/mcp",
+		"https://edge-{scope}.example.test/mcp",
+		"https://{scope}.{scope}.example.test/mcp",
+		"https://{scope}.example.test/mcp?x=1",
+		"https://{scope}.example.test/mcp#",
+		"https://user@{scope}.example.test/mcp",
+		"https://{scope}.-example.test/mcp",
+		"https://{scope}.example.test:99999/mcp",
+	} {
+		config.MCPScopeRoute = &MCPScopeRoute{ScopePrefix: "svc-", URLTemplate: template}
+		if _, err := New(config, identityTestServer); err != ErrDenied {
+			t.Fatal("invalid scope route accepted", template)
+		}
+	}
+	config.MCPScopeRoute = &MCPScopeRoute{ScopePrefix: "svc-", URLTemplate: "https://{scope}.example.test/mcp"}
+	config.MCPRecipients = []MCPRecipient{}
+	if _, err := New(config, identityTestServer); err != ErrDenied {
+		t.Fatal("mixed exact and canonical policy accepted")
 	}
 }

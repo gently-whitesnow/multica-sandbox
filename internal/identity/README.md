@@ -112,6 +112,30 @@ change acceptance for other identity consumers. An empty list denies all managed
 Omission preserves the existing selection behavior. Anonymous and static-header
 MCPs retain the same egress and do not use this policy.
 
+As an alternative to `mcp_recipients`, one controller-owned
+`mcp_scope_route` derives the exact destination and expected audience from a
+managed entry's explicit `iam.scope`. The two policies are mutually exclusive,
+including an empty recipient list.
+
+```json
+{
+  "mcp_scope_route": {
+    "scope_prefix": "svc-",
+    "url_template": "https://stage.{scope}.tools.example.test:8080/mcp"
+  }
+}
+```
+
+The scope must be one lowercase DNS label starting with the configured prefix.
+The placeholder occupies an entire hostname label. For `svc-metrics`, the
+selected URL must exactly equal
+`https://stage.svc-metrics.tools.example.test:8080/mcp`, and the JWT must
+include `svc-metrics` in its audience. The same pair is checked before
+initial issuance, renewal, and relay forwarding. General issuance still uses
+`issuer.audience`. The URL template belongs to the controller operator;
+use this mode only for a DNS and routing namespace under your control.
+The resource remains responsible for roles and tool permissions.
+
 `http_services` remains an operator-owned contract for non-MCP HTTP consumers.
 Services fix an origin and exact method/path routes, optionally a clean base path.
 The shared MCP relay serves `/http/<name>/<path>` with the current JWT. The attempt

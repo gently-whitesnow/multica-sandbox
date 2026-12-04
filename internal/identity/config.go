@@ -28,6 +28,13 @@ type Config struct {
 	External      *ExternalConfig `json:"external,omitempty"`
 	HTTPServices  []HTTPService   `json:"http_services,omitempty"`
 	MCPRecipients []MCPRecipient  `json:"mcp_recipients,omitempty"`
+	MCPScopeRoute *MCPScopeRoute  `json:"mcp_scope_route,omitempty"`
+}
+
+// MCPScopeRoute matches a single scope-derived DNS label in an operator-owned URL.
+type MCPScopeRoute struct {
+	ScopePrefix string `json:"scope_prefix"`
+	URLTemplate string `json:"url_template"`
 }
 
 // MCPRecipient restricts managed MCP credentials to an exact agent and endpoint.

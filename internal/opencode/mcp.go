@@ -122,10 +122,17 @@ func (r *running) mcpUpstream(name string) (mcpTarget, error) {
 		return mcpTarget{}, relay.ErrPolicy
 	}
 	if connection.identity && r.adapter != nil {
-		if policy, ok := r.adapter.Issuer.(interface {
+		ref := identity.Ref{Server: r.adapter.Server, WorkspaceID: r.task.WorkspaceID, AgentID: r.task.AgentID}
+		switch policy := r.adapter.Issuer.(type) {
+		case interface {
+			AllowsScopedMCP(identity.Ref, string, string) bool
+		}:
+			if !policy.AllowsScopedMCP(ref, connection.URL, connection.iamScope) {
+				return mcpTarget{}, relay.ErrPolicy
+			}
+		case interface {
 			AllowsMCP(identity.Ref, string) bool
-		}); ok {
-			ref := identity.Ref{Server: r.adapter.Server, WorkspaceID: r.task.WorkspaceID, AgentID: r.task.AgentID}
+		}:
 			if !policy.AllowsMCP(ref, connection.URL) {
 				return mcpTarget{}, relay.ErrPolicy
 			}

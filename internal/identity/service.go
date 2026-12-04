@@ -18,6 +18,7 @@ type Service struct {
 	issuer        *issuer
 	allowHTTP     bool
 	mcpRecipients map[mcpRecipientKey]string
+	mcpScopeRoute *MCPScopeRoute
 	http          map[string]HTTPService
 	debug         Debug
 }
@@ -48,7 +49,7 @@ func New(c Config, server string) (*Service, error) {
 			return nil, err
 		}
 	}
-	if err := s.configureMCPRecipients(c.MCPRecipients); err != nil {
+	if err := s.configureMCP(c.MCPRecipients, c.MCPScopeRoute); err != nil {
 		return nil, err
 	}
 	if err := s.configureHTTP(c.HTTPServices, c.AllowHTTP); err != nil {
