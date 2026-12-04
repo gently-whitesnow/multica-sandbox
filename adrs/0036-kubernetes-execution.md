@@ -27,7 +27,9 @@ Use the template's empty workdir volume for episodic attempts.
 PVC annotations and labels record the conversation, generation, opaque workdir ID,
 last use and active attempt. Resource versions serialize reservations against other
 writers and collection. If a bound workdir prevents startup before the deadline,
-retire its generation and try a new PVC once. The adapter sees a fresh workdir ID
+reserve its generation and try a new PVC once. Retire the old generation only
+after the replacement Pod is ready. Failed or interrupted replacements discard
+the candidate and preserve the old workdir. The adapter sees a fresh workdir ID
 and reports lost continuity when Multica supplied a prior session. Delete Sandboxes
 conditionally by UID and keep referenced PVCs until the backing Pods are gone.
 

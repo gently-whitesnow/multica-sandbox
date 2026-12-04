@@ -22,7 +22,7 @@ func seedSession(t *testing.T, f *fixture, w execution.Workdir, holder string, b
 		_, err := f.pvcs().Update(t.Context(), p, metav1.UpdateOptions{})
 		checkOK(t, err)
 	}
-	checkOK(t, f.release(t.Context(), s, holder, false))
+	checkOK(t, f.release(t.Context(), s, holder, ""))
 	return s
 }
 
@@ -117,5 +117,24 @@ func TestSessionQuotaRefusalLeavesExistingWorkdirsUsable(t *testing.T) {
 	id, reused := must(t, started, err).Workdir()
 	if id != old.workdir || !reused {
 		t.Fatalf("workdir after quota rejection = %q, reused=%t", id, reused)
+	}
+}
+
+func TestSessionSelectsHighestNonSupersededGeneration(t *testing.T) {
+	f := newFixture(t)
+	original := seedSession(t, f, issueWorkdir, "seed", true)
+	s, err := f.createSession(t.Context(), "ready", original.key, issueWorkdir, 2)
+	ready := must(t, s, err)
+	checkOK(t, f.release(t.Context(), ready, "ready", ""))
+	s, err = f.createSession(t.Context(), "retired", original.key, issueWorkdir, 3)
+	retired := must(t, s, err)
+	p := f.pvc(t.Context(), retired.name)
+	delete(p.Annotations, activeKey)
+	p.Annotations[supersededKey] = f.stamp()
+	_, err = f.pvcs().Update(t.Context(), p, metav1.UpdateOptions{})
+	checkOK(t, err)
+	s, err = f.acquire(t.Context(), "resume", issueWorkdir)
+	if resumed := must(t, s, err); resumed.workdir != ready.workdir || !resumed.reused || resumed.nextGeneration != 4 {
+		t.Fatalf("selected generation = %+v, want %s", resumed, ready.name)
 	}
 }

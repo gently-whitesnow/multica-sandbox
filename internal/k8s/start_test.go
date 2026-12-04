@@ -138,6 +138,50 @@ func assertSuperseded(t *testing.T, f *fixture, old session) {
 	}
 }
 
+func TestK3sFailoverCommitsOnlyAfterReady(t *testing.T) {
+	for name, ready := range map[string]bool{"commit": true, "rollback": false} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				old := seedSession(t, f, issueWorkdir, "seed", true)
+				deleted := observeGC(t, f, nil)
+				nextName := sessionName(old.key, "2")
+				f.beforePod = func(p *v1.Pod) {
+					claim := p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName
+					if claim == nextName {
+						previous := f.pvc(t.Context(), old.name)
+						if previous.Annotations[activeKey] != "" || previous.Annotations[supersededKey] != "" ||
+							previous.Annotations[replacementKey] != p.Name {
+							t.Fatalf("old generation changed before candidate readiness: %v", previous.Annotations)
+						}
+						if ready {
+							return
+						}
+					}
+					p.Status = v1.PodStatus{Phase: v1.PodPending, Conditions: []v1.PodCondition{{
+						Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable, Message: k3sLostPVNode,
+					}}}
+				}
+				started, err := f.Start(t.Context(), "failover", issueWorkdir)
+				if !ready {
+					requireTransient(t, err)
+					assertWorkdirPreserved(t, f, old)
+					if !reflect.DeepEqual(*deleted, []string{nextName}) {
+						t.Fatalf("rollback deleted %v, want only %s", *deleted, nextName)
+					}
+					return
+				}
+				r := must(t, started, err).(*run)
+				id, reused := r.Workdir()
+				if id == "" || id == old.workdir || reused || r.session.name != nextName || len(*deleted) != 0 {
+					t.Fatalf("committed workdir = %q, reused=%t, session=%+v, deleted=%v", id, reused, r.session, *deleted)
+				}
+				assertSuperseded(t, f, old)
+			})
+		})
+	}
+}
+
 func TestUnconfirmedStartupTimeoutPreservesBoundDisk(t *testing.T) {
 	for reason, message := range map[string]string{
 		"ContainerCreating": "container setup in progress",
@@ -165,6 +209,8 @@ func TestUnconfirmedStartupTimeoutPreservesBoundDisk(t *testing.T) {
 }
 
 const (
+	k3sLostPVNode            = "0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match PersistentVolume's node affinity."
+	k3sAllTainted            = "0/3 nodes are available: 3 node(s) had untolerated taint(s)."
 	cordonedNodes            = "0/3 nodes are available: 3 node(s) were unschedulable."
 	cordonWithAffinity       = "0/3 nodes are available: 1 node(s) were unschedulable, 2 node(s) didn't match PersistentVolume's node affinity."
 	insufficientWithAffinity = "0/3 nodes are available: 1 Insufficient memory, 2 node(s) didn't match PersistentVolume's node affinity."
@@ -173,6 +219,10 @@ const (
 
 func TestSchedulingStorageFailure(t *testing.T) {
 	for message, want := range map[string]bool{
+		k3sLostPVNode: true,
+		k3sAllTainted: false,
+		"0/3 nodes are available: 2 node(s) had untolerated taint(s), 1 node(s) didn't match PersistentVolume's node affinity.":                                 false,
+		"0/1 nodes are available: 1 node(s) had untolerated taint(s).":                                                                                          false,
 		"0/3 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/unreachable: }, 2 node(s) didn't match PersistentVolume's node affinity.": true,
 		"0/3 nodes are available: 3 node(s) didn't match PersistentVolume's node affinity.":                                                                     true,
 		cordonedNodes:            false,
@@ -180,13 +230,13 @@ func TestSchedulingStorageFailure(t *testing.T) {
 		insufficientWithAffinity: false,
 		notReadyWithInsufficient: false,
 		"0/2 nodes are available: 2 node(s) didn't match PersistentVolume's node affinity. preemption: 0/2 nodes are available.":                          true,
-		"0/3 nodes are available: 3 node(s) had untolerated taint {node.kubernetes.io/not-ready: }.":                                                      true,
+		"0/3 nodes are available: 3 node(s) had untolerated taint {node.kubernetes.io/not-ready: }.":                                                      false,
+		"0/3 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/not-ready: }, 2 node(s) had volume node affinity conflict.":         true,
 		"0/3 nodes are available: 2 node(s) didn't match PersistentVolume's node affinity":                                                                false,
 		"0/3 nodes are available: 4 node(s) had volume node affinity conflict.":                                                                           false,
 		"0/3 nodes are available: 1 Too many pods, 2 node(s) had volume node affinity conflict.":                                                          false,
 		"0/3 nodes are available: 1 node(s) had untolerated taint {custom: node.kubernetes.io/unreachable}, 2 node(s) had volume node affinity conflict.": false,
 		"0/3 nodes are available: 3 node(s) didn't match Pod's node affinity/selector.":                                                                   false,
-		"0/3 nodes are available: 3 node(s) had untolerated taint(s).":                                                                                    false,
 	} {
 		if got := schedulingStorageFailure(message); got != want {
 			t.Errorf("storage evidence for %q = %t, want %t", message, got, want)
@@ -196,6 +246,7 @@ func TestSchedulingStorageFailure(t *testing.T) {
 
 func TestAmbiguousSchedulingFailurePreservesBoundDisk(t *testing.T) {
 	for name, message := range map[string]string{
+		"all nodes tainted":           k3sAllTainted,
 		"cordon":                      cordonedNodes,
 		"cordon with volume affinity": cordonWithAffinity,
 		"insufficient memory with volume affinity": insufficientWithAffinity,
@@ -235,7 +286,7 @@ func TestWorkdirListDeadlinePreservesBoundDisk(t *testing.T) {
 func assertWorkdirPreserved(t *testing.T, f *fixture, old session) {
 	t.Helper()
 	p := f.pvc(t.Context(), old.name)
-	if p.Annotations[activeKey] != "" || p.Annotations[supersededKey] != "" ||
+	if p.Annotations[activeKey] != "" || p.Annotations[supersededKey] != "" || p.Annotations[replacementKey] != "" ||
 		p.Annotations[workdirKey] != old.workdir || p.Labels[generationLabel] != old.generation {
 		t.Fatalf("startup failure changed the retained generation: %v", p.Annotations)
 	}

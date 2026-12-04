@@ -182,3 +182,29 @@ func podWithWorkdir(f *fixture, name, claim string) *v1.Pod {
 	}}}
 	return p
 }
+
+func TestReconcileDiscardsUncommittedReplacement(t *testing.T) {
+	f := newFixture(t)
+	s, err := f.acquire(t.Context(), "previous", issueWorkdir)
+	old := must(t, s, err)
+	checkOK(t, f.release(t.Context(), old, "previous", "candidate"))
+	_, err = f.createSession(t.Context(), "candidate", old.key, issueWorkdir, 2)
+	checkOK(t, err)
+
+	// Both claims must survive an expired TTL and the count limit while the
+	// candidate is pending. The old disk has no active attempt or live Pod.
+	cfg := Retention{TTL: -time.Second, Max: 1}
+	deleted := observeGC(t, f, nil)
+	checkOK(t, f.Collect(t.Context(), cfg))
+	if len(*deleted) != 0 {
+		t.Fatalf("GC deleted claims during replacement: %v", *deleted)
+	}
+	if _, err := f.acquire(t.Context(), "parallel", issueWorkdir); !errors.Is(err, errSessionBusy) {
+		t.Fatalf("reservation did not protect in-progress replacement: %v", err)
+	}
+	checkOK(t, f.Reconcile(t.Context()))
+	assertWorkdirPreserved(t, f, old)
+	if want := []string{sessionName(old.key, "2")}; !reflect.DeepEqual(*deleted, want) {
+		t.Fatalf("reconcile deleted %v, want %v", *deleted, want)
+	}
+}

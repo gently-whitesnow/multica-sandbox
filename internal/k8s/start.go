@@ -32,35 +32,48 @@ func (b *Backend) Start(ctx context.Context, attempt string, w execution.Workdir
 		return nil, err
 	}
 	shutdown := b.now().Add(b.config.AttemptTimeout).Add(shutdownGrace)
-	for fallback := false; ; fallback = true {
-		r := &run{backend: b, name: "mc-attempt-" + digest(b.config.Owner, attempt, uuid.NewString())}
-		r.session, err = b.acquire(ctx, r.name, w)
-		if errors.Is(err, errSessionBusy) || errors.Is(err, errSessionDeleting) {
-			return nil, execution.Transient(err)
-		}
-		if err != nil {
-			return nil, err
-		}
-		err = r.start(ctx, template, shutdown)
-		if err == nil {
-			return r, nil
-		}
-		// A failed create without a UID may have reached the API server. Reconcile
-		// removes ambiguous resources and releases their reservations on restart.
-		var uncertain *uncertainCreate
-		if errors.As(err, &uncertain) || b.leader.Err() != nil {
-			return nil, err
-		}
-		var failure *startupFailure
-		replace := !fallback && ctx.Err() == nil && r.session.reused && r.session.bound &&
-			errors.As(err, &failure) && failure.storage
-		if cleanup := r.remove(b.leader, replace); cleanup != nil {
-			return nil, errors.Join(err, cleanup)
-		}
-		if !replace {
-			return nil, execution.Transient(err)
-		}
+	r := b.newRun(attempt)
+	r.session, err = b.acquire(ctx, r.name, w)
+	if errors.Is(err, errSessionBusy) || errors.Is(err, errSessionDeleting) {
+		return nil, execution.Transient(err)
 	}
+	if err != nil {
+		return nil, err
+	}
+	err = r.start(ctx, template, shutdown)
+	if err == nil {
+		return r, nil
+	}
+	if b.uncertainStart(err) {
+		return nil, err
+	}
+	var failure *startupFailure
+	if ctx.Err() == nil && r.session.reused && r.session.bound && errors.As(err, &failure) && failure.storage {
+		return r.replace(ctx, attempt, w, template, shutdown)
+	}
+	return nil, rejectedStart(err, r.Remove(b.leader))
+}
+
+func (b *Backend) newRun(attempt string) *run {
+	return &run{backend: b, name: "mc-attempt-" + digest(b.config.Owner, attempt, uuid.NewString())}
+}
+
+// Ambiguous creates can still take effect. Reconcile removes their resources
+// and resolves any outstanding workdir replacement when a leader starts.
+func (b *Backend) uncertainStart(err error) bool {
+	var uncertain *uncertainCreate
+	return b.leader.Err() != nil || errors.As(err, &uncertain)
+}
+
+func rejectedStart(err, cleanup error) error {
+	if cleanup != nil {
+		var rejected *execution.RejectedError
+		if errors.As(err, &rejected) {
+			err = rejected.Err
+		}
+		return errors.Join(err, cleanup)
+	}
+	return execution.Transient(err)
 }
 
 type uncertainCreate struct{ error }
@@ -100,12 +113,15 @@ func (r *run) Result() execution.Result { return execution.Result{Disposable: r.
 
 func (r *run) Workdir() (string, bool) { return r.session.workdir, r.session.reused }
 
-func (r *run) Remove(ctx context.Context) error { return r.remove(ctx, false) }
+func (r *run) Remove(ctx context.Context) error {
+	return r.teardown(ctx, func(ctx context.Context) error {
+		return r.backend.release(ctx, r.session, r.name, "")
+	})
+}
 
-func (r *run) remove(parent context.Context, supersede bool) error {
+func (r *run) teardown(parent context.Context, cleanup func(context.Context) error) error {
 	b := r.backend
-	// The attempt deadline may have expired. Cleanup is still restricted to the
-	// current leader, and the next leader can recover any abandoned resources.
+	// Cleanup can outlive the attempt deadline while the Lease is held.
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	stop := context.AfterFunc(b.leader, cancel)
@@ -116,7 +132,7 @@ func (r *run) remove(parent context.Context, supersede bool) error {
 	if err := b.deleteSandbox(ctx, r.name, r.uid); err != nil {
 		return err
 	}
-	return b.release(ctx, r.session, r.name, supersede)
+	return cleanup(ctx)
 }
 
 func (b *Backend) deleteSandbox(ctx context.Context, name string, uid types.UID) error {

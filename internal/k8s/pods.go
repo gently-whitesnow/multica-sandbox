@@ -139,22 +139,30 @@ func schedulingStorageFailure(message string) bool {
 	if !ok || err != nil || remaining < 1 {
 		return false
 	}
+	total, tainted := remaining, 0
 	// Preemption diagnostics describe a separate scheduling phase.
 	reasons, _, _ = strings.Cut(reasons, ". preemption:")
 	for entry := range strings.SplitSeq(strings.TrimSuffix(reasons, "."), ",") {
 		count, reason, _ := strings.Cut(strings.TrimSpace(entry), " ")
 		rejected, err := strconv.Atoi(count)
-		if err != nil || rejected < 1 || rejected > remaining || !storageSchedulingReason(reason) {
+		if err != nil || rejected < 1 || rejected > remaining {
 			return false
+		}
+		switch reason {
+		case "node(s) didn't match persistentvolume's node affinity", "node(s) had volume node affinity conflict":
+		default:
+			if rejected != 1 || tainted != 0 || !storageSchedulingTaint(reason) {
+				return false
+			}
+			tainted++
 		}
 		remaining -= rejected
 	}
-	return remaining == 0
+	return remaining == 0 && tainted < total
 }
 
-func storageSchedulingReason(reason string) bool {
-	switch reason {
-	case "node(s) didn't match persistentvolume's node affinity", "node(s) had volume node affinity conflict":
+func storageSchedulingTaint(reason string) bool {
+	if reason == "node(s) had untolerated taint(s)" {
 		return true
 	}
 	taint, ok := strings.CutPrefix(reason, "node(s) had untolerated taint {")

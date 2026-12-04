@@ -30,6 +30,7 @@ const (
 	lastUsedKey     = prefix + "last_used"
 	workdirKey      = prefix + "workdir_id"
 	supersededKey   = prefix + "superseded"
+	replacementKey  = prefix + "replacement_attempt"
 )
 
 var errSessionBusy = errors.New("session workdir is busy")
@@ -39,6 +40,7 @@ type session struct {
 	name, key, generation, workdir string
 	uid                            types.UID
 	reused, bound                  bool
+	nextGeneration                 int64
 }
 
 func digest(parts ...string) string {
@@ -60,7 +62,7 @@ func (b *Backend) acquire(ctx context.Context, attempt string, w execution.Workd
 	if err != nil {
 		return session{}, err
 	}
-	if pvc == nil || pvc.Annotations[supersededKey] != "" {
+	if pvc == nil {
 		return b.createSession(ctx, attempt, key, w, generation+1)
 	}
 	if pvc.Annotations[activeKey] != "" {
@@ -75,7 +77,9 @@ func (b *Backend) acquire(ctx context.Context, attempt string, w execution.Workd
 	if err != nil {
 		return session{}, err
 	}
-	return sessionFrom(pvc, true), nil
+	s := sessionFrom(pvc, true)
+	s.nextGeneration = generation + 1
+	return s, nil
 }
 
 func (b *Backend) latest(ctx context.Context, key string, w execution.Workdir) (*v1.PersistentVolumeClaim, int64, error) {
@@ -84,15 +88,19 @@ func (b *Backend) latest(ctx context.Context, key string, w execution.Workdir) (
 		return nil, 0, err
 	}
 	var latest *v1.PersistentVolumeClaim
-	var highest int64
+	var highest, highestUsable int64
 	for i := range list.Items {
 		p := &list.Items[i]
 		generation, err := strconv.ParseInt(p.Labels[generationLabel], 10, 64)
 		if err != nil || generation <= 0 || !b.validSession(p, key, w) {
 			return nil, 0, fmt.Errorf("invalid session PVC metadata")
 		}
-		if generation > highest {
-			latest, highest = p, generation
+		if p.Annotations[replacementKey] != "" {
+			return nil, 0, errSessionBusy
+		}
+		highest = max(highest, generation)
+		if generation > highestUsable && p.Annotations[supersededKey] == "" {
+			latest, highestUsable = p, generation
 		}
 	}
 	if latest != nil && latest.DeletionTimestamp != nil {
@@ -156,23 +164,20 @@ func matching(key, value, key2, value2 string) metav1.ListOptions {
 	return metav1.ListOptions{LabelSelector: values.String()}
 }
 
-func (b *Backend) clearActive(ctx context.Context, p *v1.PersistentVolumeClaim, supersede bool) error {
+func (b *Backend) clearActive(ctx context.Context, p *v1.PersistentVolumeClaim) error {
 	delete(p.Annotations, activeKey)
 	p.Annotations[lastUsedKey] = b.stamp()
-	if supersede {
-		p.Annotations[supersededKey] = p.Annotations[lastUsedKey]
-	}
 	_, err := b.pvcs().Update(ctx, p, metav1.UpdateOptions{})
 	return err
 }
 
-func (b *Backend) release(ctx context.Context, s session, attempt string, supersede bool) error {
+func (b *Backend) release(ctx context.Context, s session, attempt, replacement string) error {
 	if s.name == "" {
 		return nil
 	}
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		p, err := b.pvcs().Get(ctx, s.name, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) && replacement == "" {
 			return nil
 		}
 		if err != nil {
@@ -181,12 +186,15 @@ func (b *Backend) release(ctx context.Context, s session, attempt string, supers
 		if p.UID != s.uid || !b.ownsClaim(p) || p.DeletionTimestamp != nil {
 			return fmt.Errorf("session PVC changed before release")
 		}
-		if p.Annotations[activeKey] == "" && (!supersede || p.Annotations[supersededKey] != "") {
+		if p.Annotations[activeKey] == "" && p.Annotations[replacementKey] == replacement {
 			return nil
 		}
 		if p.Annotations[activeKey] != attempt {
 			return fmt.Errorf("session PVC reservation changed before release")
 		}
-		return b.clearActive(ctx, p, supersede)
+		if replacement != "" {
+			p.Annotations[replacementKey] = replacement
+		}
+		return b.clearActive(ctx, p)
 	})
 }

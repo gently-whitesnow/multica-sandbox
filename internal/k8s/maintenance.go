@@ -38,6 +38,13 @@ func (b *Backend) Reconcile(ctx context.Context) error {
 		return err
 	}
 	for _, p := range claims.Items {
+		if b.ownsClaim(&p) && p.Annotations[replacementKey] != "" {
+			if err := b.reconcileReplacement(ctx, &p, claims.Items); err != nil {
+				return err
+			}
+		}
+	}
+	for _, p := range claims.Items {
 		if !b.ownsClaim(&p) || p.Annotations[activeKey] == "" || p.DeletionTimestamp != nil {
 			continue
 		}
@@ -61,7 +68,7 @@ func (b *Backend) reconcileClaim(ctx context.Context, snapshot *v1.PersistentVol
 			p.Annotations[activeKey] != snapshot.Annotations[activeKey] {
 			return nil
 		}
-		return b.clearActive(ctx, p, false)
+		return b.clearActive(ctx, p)
 	})
 }
 
@@ -185,7 +192,7 @@ func (b *Backend) collectionPlan(ctx context.Context, cfg Retention, claims []v1
 		}
 		kept++
 		// Even a Pod on a lost node can still write to its old disk.
-		if _, referenced := live[p.Name]; referenced || p.Annotations[activeKey] != "" {
+		if _, referenced := live[p.Name]; referenced || p.Annotations[activeKey] != "" || p.Annotations[replacementKey] != "" {
 			continue
 		}
 		a := p.Annotations
