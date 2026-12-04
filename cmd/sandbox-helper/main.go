@@ -1,6 +1,5 @@
 // Command sandbox-helper is the controller-owned static helper image-mounted into
-// attempts (ADR 0015). It holds no credentials and trusts no attempt input beyond
-// the bytes it forwards.
+// attempts (ADR 0015) or installed by the tools publisher (ADR 0002).
 package main
 
 import (
@@ -17,6 +16,10 @@ const attemptUser = 65532
 func main() {
 	var err error
 	switch {
+	case len(os.Args) == 3 && os.Args[1] == "install":
+		err = install(os.Args[2])
+	case len(os.Args) >= 2 && os.Args[1] == "exec-env":
+		err = execEnv(os.Args[2:], os.Stdin)
 	case len(os.Args) == 3 && os.Args[1] == "init":
 		err = initialize(os.Args[2])
 	case len(os.Args) >= 2 && os.Args[1] == "dind":
@@ -34,7 +37,7 @@ func main() {
 		}
 		err = <-errs
 	default:
-		err = fmt.Errorf("usage: sandbox-helper init DIR | forward LISTEN TARGET [LISTEN TARGET]... | dind [FLAG]... | dind-wait TIMEOUT | prune DIR | du DIR | drop DIR [MIRROR]...")
+		err = fmt.Errorf("usage: sandbox-helper init DIR | forward LISTEN TARGET [LISTEN TARGET]... | dind [FLAG]... | dind-wait TIMEOUT | prune DIR | du DIR | drop DIR [MIRROR]... | install DEST | exec-env [--workdir DIR] -- CMD [ARG]...")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

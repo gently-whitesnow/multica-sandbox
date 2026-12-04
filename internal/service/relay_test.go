@@ -11,7 +11,7 @@ import (
 func TestMulticaRelayRequiresCLIArtifact(t *testing.T) {
 	relay := &RelayConfig{Listen: ":8091", URL: "http://multica-relay:8091"}
 	for _, c := range []OpenCodeConfig{{MulticaRelay: relay}, {MulticaCLI: "example.invalid/cli@sha256:" + strings.Repeat("a", 64)}} {
-		if _, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &c}, t.TempDir(), nil, &docker.Backend{}); err == nil || !strings.Contains(err.Error(), "require each other") {
+		if _, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &c}, t.TempDir(), nil, dockerRuntime{&docker.Backend{}}); err == nil || !strings.Contains(err.Error(), "require each other") {
 			t.Fatalf("relay and CLI artifact accepted separately: %v", err)
 		}
 	}
@@ -30,9 +30,34 @@ func TestRepositoryCheckoutRequiresHelperAndRelays(t *testing.T) {
 		"forge only":     {ForgeRelay: &RelayConfig{Listen: ":8094", URL: "https://git-relay:8094"}, Helper: cli, MulticaRelay: multica, MulticaCLI: cli},
 		"https relay":    {GitRelay: &RelayConfig{Listen: ":8093", URL: "https://git-relay:8093"}, GitFile: "/etc/git.json", Helper: cli, MulticaRelay: multica, MulticaCLI: cli},
 	} {
-		if _, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &c}, t.TempDir(), nil, &docker.Backend{}); err == nil || !strings.Contains(err.Error(), "require") {
+		if _, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &c}, t.TempDir(), nil, dockerRuntime{&docker.Backend{}}); err == nil || !strings.Contains(err.Error(), "require") {
 			t.Errorf("%s accepted: %v", name, err)
 		}
+	}
+}
+
+type runtimeWithoutLoopback struct{ runtimeBackend }
+
+func (runtimeWithoutLoopback) supportsLoopbackForward() bool { return false }
+
+func TestRepositoryRelaysRequireLoopbackForwarding(t *testing.T) {
+	git := &RelayConfig{URL: "http://git-relay:8093"}
+	forge := &RelayConfig{URL: "https://forge-relay:8094"}
+	for name, config := range map[string]OpenCodeConfig{
+		"git":   {GitRelay: git},
+		"forge": {ForgeRelay: forge},
+		"both":  {GitRelay: git, ForgeRelay: forge},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateLoopbackRelays(&config, dockerRuntime{}); err != nil {
+				t.Fatalf("Docker failed the loopback capability check: %v", err)
+			}
+			// The unsupported backend has no workload factory to invoke at startup.
+			_, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &config}, t.TempDir(), nil, runtimeWithoutLoopback{})
+			if err == nil || !strings.Contains(err.Error(), "require a backend with loopback forwarding") {
+				t.Fatalf("unexpected adapter startup error: %v", err)
+			}
+		})
 	}
 }
 
@@ -48,7 +73,7 @@ func TestSessionsRequireHelperAndBounds(t *testing.T) {
 		"age":       {Helper: helper, Sessions: &SessionsConfig{TTL: "72h", Max: 8, ArtifactAge: "-1h"}},
 		"budget":    {Helper: helper, Sessions: &SessionsConfig{TTL: "72h", Max: 8, Budget: "40%"}},
 	} {
-		if _, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &c}, t.TempDir(), nil, &docker.Backend{}); err == nil || !strings.Contains(err.Error(), "sessions require") {
+		if _, _, err := openCodeAdapter(t.Context(), Config{OpenCode: &c}, t.TempDir(), nil, dockerRuntime{&docker.Backend{}}); err == nil || !strings.Contains(err.Error(), "sessions require") {
 			t.Errorf("%s accepted: %v", name, err)
 		}
 	}

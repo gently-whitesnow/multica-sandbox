@@ -32,6 +32,11 @@ execution; constrain mounts, egress, credentials, resources and lifetime. Keep
 controller credentials and host sockets outside agent environments. A runner may
 report only its own execution through its controller channel.
 
+The service owns controller identity, recovery ordering, relays and fleet claims.
+The runtime binds controller state to its scope and supplies reconciliation,
+workload startup, session maintenance and admission. The adapter launches
+projected workloads through the shared execution contract.
+
 Pin toolchains by digest. Key immutable preparation caches by repository revision,
 lockfiles, toolchain, platform and setup recipe. Each run gets private writable
 state and fresh authorization; credentials never enter cached snapshots. Preserve

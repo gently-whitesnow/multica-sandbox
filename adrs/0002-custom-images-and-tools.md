@@ -100,6 +100,11 @@ validates it; the pinned Multica revision and the verified agent list version th
 runner contract. Revisit when per-workspace selection or #6 needs a portable format;
 cache keys (#5) use the resolved digests and configuration.
 
+For a Kubernetes execution pod, the digest-pinned tools publisher
+(`deploy/tools.Dockerfile`) runs as UID and GID 65532. Its `install DEST` command
+writes `helper/sandbox-helper` and `bin/multica` with mode 0555 into the init
+container’s writable tools volume. The agent mounts that volume read-only.
+
 ## Consequences
 
 Users can bring their own images and tools without modifying the runtime. We own

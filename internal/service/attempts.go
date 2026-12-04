@@ -156,3 +156,23 @@ func admission(p *pool.Pool, m *metrics.Metrics) func() (bool, string, string) {
 		return ok, status.Refusal(), status.String()
 	}
 }
+
+// attemptWorkloads builds the Docker backend of attempts: runtime, resources and pool.
+func attemptWorkloads(c *OpenCodeConfig, backend *docker.Backend) (*docker.Projected, error) {
+	runtime, dind, err := attemptRuntime(c)
+	if err != nil {
+		return nil, err
+	}
+	resources, err := c.Resources.Resolve(runtime)
+	if err != nil {
+		return nil, err
+	}
+	workloads := &docker.Projected{Backend: *backend, Network: c.Network, Peers: c.Peers, Helper: c.Helper, Resources: resources, DinD: dind}
+	workloads.Runtime = runtime
+	if c.Pool != nil {
+		if workloads.Pool, workloads.Resources, err = attemptPool(c, resources); err != nil {
+			return nil, err
+		}
+	}
+	return workloads, nil
+}
