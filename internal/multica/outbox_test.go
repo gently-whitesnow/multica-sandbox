@@ -135,6 +135,50 @@ func TestQueuedReportDefersAfterOneAttemptAndReplaysWithBackoff(t *testing.T) {
 	if queued(t, dir) != 0 {
 		t.Fatal("acknowledged report still queued")
 	}
+	st, err := c.Pending()
+	if err != nil || st.Queued != 0 || st.Quarantined != 0 {
+		t.Fatalf("pending after replay=%+v err=%v", st, err)
+	}
+}
+
+func TestOutboxPendingTracksDeferredAndQuarantinedReports(t *testing.T) {
+	s := &terminalServer{status: []int{503}}
+	c, _ := outboxClient(t, s)
+	now := time.Now()
+	c.outbox.now = func() time.Time { return now }
+	if st, err := c.Pending(); err != nil || st.Queued != 0 || st.Quarantined != 0 {
+		t.Fatalf("initial pending=%+v err=%v", st, err)
+	}
+	if err := c.Deliver(context.Background(), Terminal{Task: testID}); !errors.Is(err, ErrDeferred) {
+		t.Fatalf("expected ErrDeferred, got %v", err)
+	}
+	if st, err := c.Pending(); err != nil || st.Queued != 1 || st.Quarantined != 0 {
+		t.Fatalf("deferred pending=%+v err=%v", st, err)
+	}
+	now = now.Add(10 * time.Second)
+	if delivered, err := c.Replay(context.Background()); err != nil || delivered != 1 {
+		t.Fatalf("replay delivered=%d err=%v", delivered, err)
+	}
+	if st, err := c.Pending(); err != nil || st.Queued != 0 || st.Quarantined != 0 {
+		t.Fatalf("post-replay pending=%+v err=%v", st, err)
+	}
+
+	// Repeated explicit rejection moves report into failed/; Pending must surface it as quarantined.
+	qs := &terminalServer{status: []int{400, 400, 400}}
+	qc, _ := outboxClient(t, qs)
+	qnow := time.Now()
+	qc.outbox.now = func() time.Time { return qnow }
+	if err := qc.Deliver(context.Background(), Terminal{Task: testID}); !errors.Is(err, ErrDeferred) {
+		t.Fatalf("expected ErrDeferred, got %v", err)
+	}
+	qnow = qnow.Add(10 * time.Second)
+	_, _ = qc.Replay(context.Background())
+	qnow = qnow.Add(15 * time.Minute)
+	_, _ = qc.Replay(context.Background())
+	st, err := qc.Pending()
+	if err != nil || st.Queued != 0 || st.Quarantined != 1 {
+		t.Fatalf("quarantined pending=%+v err=%v", st, err)
+	}
 }
 
 func TestUnpersistedReportKeepsOnlineRetries(t *testing.T) {

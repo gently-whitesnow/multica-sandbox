@@ -386,14 +386,14 @@ func TestDrainHoldsClaimsUntilReleased(t *testing.T) {
 func TestDrainSignalReachesServeLoop(t *testing.T) {
 	a := &fleetFake{workspaces: []multica.Workspace{{ID: "ws-a"}}, queued: map[string]int{}}
 	f := newFleetState(a, "test", t.TempDir(), slog.New(slog.DiscardHandler), map[string]string{})
-	drain := make(chan bool)
-	f.drain = drain
+	control := make(chan ControlSignal)
+	f.control = control
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- f.serve(ctx, func(context.Context, multica.Task) error { return nil }) }()
-	drain <- true
-	drain <- false
-	drain <- true
+	control <- ControlDrain
+	control <- ControlResume
+	control <- ControlDrain
 	cancel()
 	if err := <-served; err != nil {
 		t.Fatal(err)
@@ -507,4 +507,255 @@ func TestFatalAttemptErrorLetsNeighboursFinish(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not return after the neighbour finished")
 	}
+}
+
+type retiringFake struct {
+	*lockedFake
+	pending     multica.OutboxState
+	pendingErr  error
+	replays     int
+	heartbeats  int
+	registers   int
+}
+
+func (a *retiringFake) Workspaces(context.Context) ([]multica.Workspace, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.workspaces), nil
+}
+
+func (a *retiringFake) Register(ctx context.Context, ws, daemon string) (multica.Runtime, error) {
+	a.mu.Lock()
+	a.registers++
+	a.mu.Unlock()
+	return a.fleetFake.Register(ctx, ws, daemon)
+}
+
+func (a *retiringFake) Pending() (multica.OutboxState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pending, a.pendingErr
+}
+
+func (a *retiringFake) Replay(ctx context.Context) (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.replays++
+	return 0, nil
+}
+
+func (a *retiringFake) Heartbeat(ctx context.Context, rt string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.heartbeats++
+	return a.fleetFake.Heartbeat(ctx, rt)
+}
+
+func TestRetireWaitsForActiveAttemptAndOutboxThenExitsCleanly(t *testing.T) {
+	prev := replayInterval
+	replayInterval = 20 * time.Millisecond
+	t.Cleanup(func() { replayInterval = prev })
+
+	a := &retiringFake{
+		lockedFake: &lockedFake{fleetFake: &fleetFake{
+			workspaces: []multica.Workspace{{ID: "ws-a"}},
+			queued:     map[string]int{"ws-a": 1},
+		}},
+		pending: multica.OutboxState{Queued: 1},
+	}
+	f := newFleet(t, a.fleetFake)
+	f.api = a
+	control := make(chan ControlSignal, 2)
+	f.control = control
+	execute, started, release := track()
+	served := make(chan error, 1)
+	go func() { served <- f.serve(context.Background(), execute) }()
+	eventuallyLen(t, started, 1)
+
+	control <- ControlRetire
+	a.mu.Lock()
+	a.queued["ws-a"] = 5
+	claims := a.claims
+	a.mu.Unlock()
+
+	// Wakeup hint must not claim while retiring.
+	f.notify(wakeEvent{Wakeup: multica.Wakeup{Event: multica.WakeupTask}})
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case err := <-served:
+		t.Fatalf("retired while attempt still active: %v", err)
+	default:
+	}
+	a.mu.Lock()
+	if a.claims != claims {
+		t.Fatalf("claimed %d times while retiring", a.claims-claims)
+	}
+	a.mu.Unlock()
+
+	// Finish active attempt; outbox still has 1 pending report, so serve must wait.
+	close(release)
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case err := <-served:
+		t.Fatalf("retired while terminal outbox still pending: %v", err)
+	default:
+	}
+
+	// Clear outbox; next replay tick retires cleanly with nil.
+	a.mu.Lock()
+	a.pending.Queued = 0
+	a.mu.Unlock()
+	select {
+	case err := <-served:
+		if err != nil || len(f.active) != 0 {
+			t.Fatalf("retire exit err=%v active=%d", err, len(f.active))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("controller did not retire after outbox drained")
+	}
+}
+
+func TestRetireBlocksCleanExitOnQuarantinedOutboxReport(t *testing.T) {
+	a := &retiringFake{
+		lockedFake: &lockedFake{fleetFake: &fleetFake{
+			workspaces: []multica.Workspace{{ID: "ws-a"}},
+			queued:     map[string]int{"ws-a": 0},
+		}},
+		pending: multica.OutboxState{Quarantined: 1},
+	}
+	f := newFleet(t, a.fleetFake)
+	f.api = a
+	control := make(chan ControlSignal, 1)
+	f.control = control
+	served := make(chan error, 1)
+	go func() { served <- f.serve(context.Background(), func(context.Context, multica.Task) error { return nil }) }()
+	control <- ControlRetire
+	select {
+	case err := <-served:
+		if err == nil || !strings.Contains(err.Error(), "quarantined") {
+			t.Fatalf("expected quarantined retirement error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("controller did not report quarantined retirement failure")
+	}
+}
+
+func TestRetireIdleExitsImmediately(t *testing.T) {
+	a := &retiringFake{
+		lockedFake: &lockedFake{fleetFake: &fleetFake{
+			workspaces: []multica.Workspace{{ID: "ws-a"}},
+			queued:     map[string]int{"ws-a": 0},
+		}},
+	}
+	f := newFleet(t, a.fleetFake)
+	f.api = a
+	control := make(chan ControlSignal, 1)
+	f.control = control
+	served := make(chan error, 1)
+	go func() { served <- f.serve(context.Background(), func(context.Context, multica.Task) error { return nil }) }()
+	control <- ControlRetire
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("idle retire returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle controller did not retire")
+	}
+}
+
+func TestResumeCancelsRetirementInOrder(t *testing.T) {
+	a := &retiringFake{
+		lockedFake: &lockedFake{fleetFake: &fleetFake{
+			workspaces: []multica.Workspace{{ID: "ws-a"}},
+			queued:     map[string]int{"ws-a": 1},
+		}},
+	}
+	var log syncLog
+	f := newFleetState(a, "test", t.TempDir(), slog.New(slog.NewTextHandler(&log, nil)), map[string]string{})
+	control := make(chan ControlSignal, 4)
+	f.control = control
+	execute, started, release := track()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- f.serve(ctx, execute) }()
+	eventuallyLen(t, started, 1)
+
+	control <- ControlRetire
+	control <- ControlResume
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(log.String(), "retirement cancelled; claims resumed"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("resume after retirement not observed: %s", log.String())
+		}
+	}
+	a.mu.Lock()
+	a.queued["ws-a"] = 1
+	a.mu.Unlock()
+	close(release)
+	eventuallyLen(t, started, 2)
+	select {
+	case err := <-served:
+		t.Fatalf("controller exited after retirement was cancelled: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetireRevokesRemovedWorkspaceWithoutRegisteringNewOnes(t *testing.T) {
+	a := &retiringFake{
+		lockedFake: &lockedFake{fleetFake: &fleetFake{
+			workspaces: []multica.Workspace{{ID: "ws-a"}},
+			queued:     map[string]int{"ws-a": 1},
+		}},
+	}
+	var log syncLog
+	f := newFleetState(a, "test", t.TempDir(), slog.New(slog.NewTextHandler(&log, nil)), map[string]string{})
+	control := make(chan ControlSignal, 2)
+	f.control = control
+	cancelled := make(chan struct{}, 1)
+	started := make(chan struct{}, 1)
+	execute := func(ctx context.Context, _ multica.Task) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		cancelled <- struct{}{}
+		return ctx.Err()
+	}
+	served := make(chan error, 1)
+	go func() { served <- f.serve(context.Background(), execute) }()
+	<-started
+
+	control <- ControlRetire
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(log.String(), "controller retiring"); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("retirement not observed: %s", log.String())
+		}
+	}
+	a.mu.Lock()
+	regsBefore := a.registers
+	a.workspaces = []multica.Workspace{{ID: "ws-b"}}
+	a.mu.Unlock()
+	f.notify(wakeEvent{Wakeup: multica.Wakeup{Event: multica.WakeupWorkspaces}})
+
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("revoked workspace attempt was not cancelled during retirement")
+	}
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatalf("retire after revocation returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("controller did not retire after revoked attempt cancelled")
+	}
+	a.mu.Lock()
+	if a.registers != regsBefore {
+		t.Fatalf("registered %d new workspace(s) during retirement", a.registers-regsBefore)
+	}
+	a.mu.Unlock()
 }

@@ -54,13 +54,20 @@ type fleet struct {
 	// wsUp and wsErr keep wakeup connection logs to state changes.
 	wsUp  bool
 	wsErr string
-	// drain carries deploy drain requests (true) and their release (false); while
-	// draining no task is claimed, running attempts finish and report as usual.
-	drain    <-chan bool
+	// control carries ordered drain, resume and graceful retirement commands from a
+	// single signal stream.
+	control  <-chan ControlSignal
 	draining bool
+	retiring bool
 	// stopping holds controller-fatal attempt errors: no task is claimed, the other
 	// attempts finish and report, then serve returns them for a restart.
 	stopping error
+}
+
+// outboxPending is implemented by multica.Client to report queued, in-flight and
+// quarantined terminal callbacks.
+type outboxPending interface {
+	Pending() (multica.OutboxState, error)
 }
 
 // wakeupAPI is the upstream daemon WebSocket (multica.Client.Wakeups).
@@ -87,7 +94,7 @@ func serveFleet(ctx context.Context, c Config, dir string, api fleetAPI, p *cont
 		return err
 	}
 	f := newFleetState(api, c.Daemon, dir, c.logger(), known)
-	f.metrics, f.drain = c.metrics, c.Drain
+	f.metrics, f.control = c.metrics, c.Control
 	if policy != nil {
 		if f.claimAdmission, err = policy(); err != nil {
 			return err
@@ -145,8 +152,27 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 			if f.stopping != nil && len(f.active) == 0 {
 				return f.stopping
 			}
-		case draining := <-f.drain:
-			f.setDraining(draining)
+			if f.retiring && len(f.active) == 0 {
+				f.replay(ctx)
+				if done, err := f.checkRetire(); done {
+					return err
+				}
+			}
+		case cmd := <-f.control:
+			switch cmd {
+			case ControlDrain:
+				f.setDraining(true)
+			case ControlResume:
+				f.setDraining(false)
+			case ControlRetire:
+				f.setRetiring()
+				if len(f.active) == 0 {
+					f.replay(ctx)
+					if done, err := f.checkRetire(); done {
+						return err
+					}
+				}
+			}
 		case <-discovery.C:
 			if err := f.tolerate("sync", f.sync(ctx)); err != nil {
 				return err
@@ -168,6 +194,9 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 			}
 		case <-replay.C:
 			f.replay(ctx)
+			if done, err := f.checkRetire(); done {
+				return err
+			}
 		}
 	}
 }
@@ -176,7 +205,7 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 // peers, until draining, pool admission or Multica stops it. Concurrency is each agent's
 // max_concurrent_tasks, which Multica enforces at claim; Multica keeps the queue.
 func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica.Task) error) error {
-	if f.draining || f.stopping != nil {
+	if f.draining || f.retiring || f.stopping != nil {
 		return nil
 	}
 	if f.autoAdmission != nil {
@@ -225,6 +254,17 @@ func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica
 
 // setDraining holds or releases claims for a controller deploy; Multica keeps the queue.
 func (f *fleet) setDraining(draining bool) {
+	if !draining && f.retiring {
+		f.retiring = false
+		f.draining = false
+		f.metrics.Draining(false)
+		if f.stopping != nil {
+			f.log.Info("retirement cancelled; claims stay stopped until the restart", "active", len(f.active))
+		} else {
+			f.log.Info("retirement cancelled; claims resumed", "active", len(f.active))
+		}
+		return
+	}
 	if draining == f.draining {
 		return
 	}
@@ -238,6 +278,41 @@ func (f *fleet) setDraining(draining bool) {
 	default:
 		f.log.Info("claims resumed after drain", "active", len(f.active))
 	}
+}
+
+// setRetiring closes claims and schedules a clean exit once active attempts and queued
+// terminal reports finish; heartbeats and relays continue until exit.
+func (f *fleet) setRetiring() {
+	if f.retiring {
+		return
+	}
+	f.retiring = true
+	f.draining = true
+	f.metrics.Draining(true)
+	f.log.Info("controller retiring", "active", len(f.active))
+}
+
+func (f *fleet) checkRetire() (bool, error) {
+	if !f.retiring || len(f.active) > 0 {
+		return false, nil
+	}
+	if outbox, ok := f.api.(outboxPending); ok {
+		st, err := outbox.Pending()
+		if err != nil {
+			f.log.Warn("terminal outbox check failed during retirement", "error", err.Error())
+			return false, nil
+		}
+		if st.Queued > 0 {
+			return false, nil
+		}
+		if st.Quarantined > 0 {
+			err := fmt.Errorf("cannot retire cleanly: %d quarantined terminal report(s) in outbox/failed", st.Quarantined)
+			f.log.Error("retirement blocked by quarantined terminal reports", "quarantined", st.Quarantined)
+			return true, err
+		}
+	}
+	f.log.Info("controller retired")
+	return true, f.stopping
 }
 
 // stop holds claims after a controller-fatal attempt error, so it does not cancel the
@@ -262,7 +337,7 @@ func (f *fleet) finish(done completion) {
 	}
 }
 
-const replayInterval = 5 * time.Second
+var replayInterval = 5 * time.Second
 
 func (f *fleet) replay(ctx context.Context) {
 	delivered, err := f.api.Replay(ctx)

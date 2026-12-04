@@ -16,6 +16,15 @@ import (
 	"github.com/gently-whitesnow/multica-sandbox/internal/metrics"
 )
 
+// ControlSignal is an ordered runtime control command delivered to the fleet loop.
+type ControlSignal int
+
+const (
+	ControlResume ControlSignal = iota
+	ControlDrain
+	ControlRetire
+)
+
 type Config struct {
 	Kubernetes *K8sConfig      `json:"kubernetes,omitempty"`
 	OpenCode   *OpenCodeConfig `json:"opencode,omitempty"`
@@ -28,8 +37,8 @@ type Config struct {
 	Timeout    string          `json:"timeout"`
 	Debug      bool            `json:"debug,omitempty"`
 	// MetricsListen, when set, serves metrics.Path on this host:port (ADR 0025).
-	MetricsListen string      `json:"metrics_listen,omitempty"`
-	Drain         <-chan bool `json:"-"`
+	MetricsListen string               `json:"metrics_listen,omitempty"`
+	Control       <-chan ControlSignal `json:"-"`
 	log           *slog.Logger
 	metrics       *metrics.Metrics
 }

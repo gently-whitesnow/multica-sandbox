@@ -99,6 +99,48 @@ func (c *Client) Deliver(ctx context.Context, t Terminal) error {
 	return ErrDeferred
 }
 
+// OutboxState reports queued/in-flight and quarantined terminal callbacks.
+type OutboxState struct {
+	Queued      int
+	Quarantined int
+}
+
+// Pending returns the number of queued/in-flight and quarantined (failed/) terminal
+// callbacks in the outbox. Quarantined reports were repeatedly rejected and are NOT
+// acknowledged by Multica.
+func (c *Client) Pending() (OutboxState, error) {
+	o := c.outbox
+	if o == nil {
+		return OutboxState{}, nil
+	}
+	o.mu.Lock()
+	inFlight := len(o.flight)
+	o.mu.Unlock()
+	queued, err := countJSONFiles(o.dir)
+	if err != nil {
+		return OutboxState{}, err
+	}
+	quarantined, err := countJSONFiles(filepath.Join(o.dir, "failed"))
+	if err != nil && !os.IsNotExist(err) {
+		return OutboxState{}, err
+	}
+	return OutboxState{Queued: max(queued, inFlight), Quarantined: quarantined}, nil
+}
+
+func countJSONFiles(dir string) (int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			n++
+		}
+	}
+	return n, nil
+}
+
 // Replay retries due queued callbacks once each; it runs before workspace recovery.
 func (c *Client) Replay(ctx context.Context) (int, error) {
 	o := c.outbox

@@ -5,28 +5,35 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gently-whitesnow/multica-sandbox/internal/service"
 )
 
-// TestDrainSignals pins the host deploy contract: SIGUSR1 drains, SIGUSR2 resumes.
-func TestDrainSignals(t *testing.T) {
+// TestControlSignals pins the host deploy contract on a single ordered stream:
+// SIGUSR1 drains, SIGUSR2 resumes, SIGHUP retires.
+func TestControlSignals(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	drain := drainSignals(ctx)
-	for _, want := range []bool{true, false} {
-		sig := syscall.SIGUSR2
-		if want {
-			sig = syscall.SIGUSR1
-		}
-		if err := syscall.Kill(syscall.Getpid(), sig); err != nil {
+	control := controlSignals(ctx)
+	for _, tc := range []struct {
+		sig  syscall.Signal
+		want service.ControlSignal
+	}{
+		{syscall.SIGUSR1, service.ControlDrain},
+		{syscall.SIGUSR2, service.ControlResume},
+		{syscall.SIGHUP, service.ControlRetire},
+		{syscall.SIGUSR2, service.ControlResume},
+	} {
+		if err := syscall.Kill(syscall.Getpid(), tc.sig); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case got := <-drain:
-			if got != want {
-				t.Fatalf("%v: drain=%v", sig, got)
+		case got := <-control:
+			if got != tc.want {
+				t.Fatalf("%v: got=%v want=%v", tc.sig, got, tc.want)
 			}
 		case <-time.After(5 * time.Second):
-			t.Fatalf("%v not delivered", sig)
+			t.Fatalf("%v not delivered", tc.sig)
 		}
 	}
 }
