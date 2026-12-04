@@ -110,12 +110,23 @@ func execInput(args []string, env map[string]string) ([]string, []byte, error) {
 }
 
 func (r *run) call(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	leader := r.backend.leader
+	if err := leader.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(leader, cancel)
+	defer stop()
 	pod, err := r.ownedPod(ctx)
 	if err != nil {
 		return err
 	}
 	if pod.DeletionTimestamp != nil {
 		return fmt.Errorf("Sandbox Pod is terminating")
+	}
+	if err := leader.Err(); err != nil {
+		return err
 	}
 	return r.backend.exec(ctx, pod.Name, args, stdin, stdout, stderr)
 }

@@ -28,7 +28,7 @@ func runK8s(ctx context.Context, c Config, stateDir, tokenPath string, out io.Wr
 		return fmt.Errorf("load Kubernetes client configuration: %w", err)
 	}
 	c.Kubernetes = &k
-	return k8s.WithLeader(ctx, config, k.Namespace, k.LeaseName, k.HolderIdentity, func(leader context.Context) error {
+	return k8s.WithLeader(ctx, config, k.Namespace, k.LeaseName, k.leaseHolder, func(leader context.Context) error {
 		backend, err := k8s.New(leader, k8s.Config{Namespace: k.Namespace, Template: k.Template, Owner: c.Daemon,
 			StorageClass: k.StorageClass, WorkdirSize: resource.MustParse(k.WorkdirSize), StartupTimeout: startup, AttemptTimeout: timeout}, config)
 		if err != nil {

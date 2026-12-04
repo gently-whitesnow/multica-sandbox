@@ -100,3 +100,22 @@ func TestFreshGenerationCreateConflict(t *testing.T) {
 		t.Fatalf("create conflict = %v", err)
 	}
 }
+
+func TestSessionQuotaRefusalLeavesExistingWorkdirsUsable(t *testing.T) {
+	f := newFixture(t)
+	old := seedSession(t, f, issueWorkdir, "seed", false)
+	forbidden := apierrors.NewForbidden(v1.Resource("persistentvolumeclaims"), "new-workdir", errors.New("exceeded quota: session-storage"))
+	f.coreFake.PrependReactor("create", "persistentvolumeclaims", func(clienttest.Action) (bool, runtime.Object, error) {
+		return true, nil, forbidden
+	})
+	if _, err := f.Start(t.Context(), "new", execution.Workdir{Issue: "new-issue"}); !errors.Is(err, forbidden) {
+		t.Fatalf("quota rejection lost its cause: %v", err)
+	} else {
+		requireTransient(t, err)
+	}
+	started, err := f.Start(t.Context(), "resume", issueWorkdir)
+	id, reused := must(t, started, err).Workdir()
+	if id != old.workdir || !reused {
+		t.Fatalf("workdir after quota rejection = %q, reused=%t", id, reused)
+	}
+}

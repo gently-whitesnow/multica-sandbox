@@ -51,9 +51,9 @@ func (b *Backend) Start(ctx context.Context, attempt string, w execution.Workdir
 		if errors.As(err, &uncertain) || b.leader.Err() != nil {
 			return nil, err
 		}
-		var deadline *startupDeadline
+		var failure *startupFailure
 		replace := !fallback && ctx.Err() == nil && r.session.reused && r.session.bound &&
-			errors.As(err, &deadline) && deadline.storage
+			errors.As(err, &failure) && failure.storage
 		if cleanup := r.remove(b.leader, replace); cleanup != nil {
 			return nil, errors.Join(err, cleanup)
 		}

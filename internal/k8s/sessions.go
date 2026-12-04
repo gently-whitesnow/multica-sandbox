@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
@@ -132,6 +133,9 @@ func (b *Backend) createSession(ctx context.Context, attempt, key string, w exec
 	pvc, err := b.pvcs().Create(ctx, pvc, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) {
 		return session{}, errSessionBusy
+	}
+	if apierrors.IsForbidden(err) && strings.Contains(strings.ToLower(err.Error()), "quota") {
+		return session{}, execution.Transient(err)
 	}
 	if err != nil {
 		return session{}, err

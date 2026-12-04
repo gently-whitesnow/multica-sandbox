@@ -16,6 +16,9 @@ const memoryTimeout = 5 * time.Second
 func (r *run) PeakMemory() int64 { return r.peak.Load() }
 
 func (r *run) execFailure(ctx context.Context, err error, failed bool) error {
+	if err := r.backend.leader.Err(); err != nil {
+		return err
+	}
 	read, cancel := context.WithTimeout(r.backend.leader, memoryTimeout)
 	defer cancel()
 	var killed bool

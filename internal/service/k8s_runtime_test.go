@@ -20,6 +20,7 @@ import (
 )
 
 const k8sDaemon = "0640d299-4a18-42ef-afde-000000000001"
+const k8sPodUID = "5e2fd8b5-a2b5-4199-8383-52ad76fbd67b"
 const k8sBlock = `"kubernetes":{"namespace":"agent-sandboxes","template":"multica-agent","cluster_uid":"cluster-test"}`
 
 func writeK8sConfig(t *testing.T, fields string) string {
@@ -37,40 +38,41 @@ func writeFixtureFile(t *testing.T, name, content string) string {
 }
 
 func TestReadConfigKubernetesDefaults(t *testing.T) {
-	t.Setenv("POD_UID", "test-pod")
+	t.Setenv("POD_UID", k8sPodUID)
 	c, err := ReadConfig(writeK8sConfig(t, `"opencode":{},`+k8sBlock))
 	if err != nil {
 		t.Fatal(err)
 	}
 	k := c.Kubernetes
 	if c.Image != "" || k.Namespace != "agent-sandboxes" || k.Template != "multica-agent" || k.ClusterUID != "cluster-test" ||
-		k.LeaseName != "multica-sandbox-"+k8sDaemon || k.HolderIdentity != "test-pod" || k.WorkdirSize != "2Gi" ||
+		k.LeaseName != "multica-sandbox-"+k8sDaemon || k.leaseHolder != k8sPodUID || k.WorkdirSize != "2Gi" ||
 		k.StartupTimeout != "150s" || k.MaxConcurrent != 1 {
 		t.Fatalf("default Kubernetes config = %+v", k)
 	}
 }
 
 func TestReadConfigKubernetesCapAndHolderOverrides(t *testing.T) {
-	t.Setenv("POD_UID", "test-pod")
-	block := strings.TrimSuffix(k8sBlock, "}") + `,"max_concurrent":0,"holder_identity":"manual","storage_class":"local-path"}`
+	t.Setenv("POD_UID", k8sPodUID)
+	block := strings.TrimSuffix(k8sBlock, "}") + `,"max_concurrent":0,"holder_identity":"manual","storage_class":"local-path","kubeconfig":"fixture"}`
 	c, err := ReadConfig(writeK8sConfig(t, `"opencode":{},`+block))
 	if err != nil {
 		t.Fatal(err)
 	}
 	k, err := c.normalizedK8s()
-	if err != nil || k.MaxConcurrent != 0 || k.HolderIdentity != "manual" || k.StorageClass != "local-path" {
+	if err != nil || k.MaxConcurrent != 0 || k.leaseHolder != "manual" || k.StorageClass != "local-path" {
 		t.Fatalf("Kubernetes overrides = %+v, %v", k, err)
 	}
 	t.Setenv("POD_UID", "")
 	c.Kubernetes.HolderIdentity = ""
 	host, _ := os.Hostname()
 	k, err = c.normalizedK8s()
-	if err != nil || k.HolderIdentity != host {
-		t.Fatalf("hostname fallback = %q, %v", k.HolderIdentity, err)
+	if err != nil || k.leaseHolder != host {
+		t.Fatalf("hostname fallback = %q, %v", k.leaseHolder, err)
 	}
 }
 
 func TestReadConfigRejectsUnsupportedKubernetesSettings(t *testing.T) {
+	t.Setenv("POD_UID", k8sPodUID)
 	for name, tc := range map[string]struct{ fields, message string }{
 		"missing OpenCode": {k8sBlock, "requires opencode"},
 		"Git relay":        {`"opencode":{"git_relay":{}},` + k8sBlock, "require a backend with loopback forwarding"},
@@ -89,9 +91,28 @@ func TestReadConfigRejectsUnsupportedKubernetesSettings(t *testing.T) {
 	}
 }
 
+func TestInClusterKubernetesRejectsUnsafeLeaseConfig(t *testing.T) {
+	for name, tc := range map[string]struct{ uid, options, message string }{
+		"missing UID":   {"", "", "requires POD_UID"},
+		"malformed UID": {"host-name", "", "valid Pod UUID"},
+		"manual holder": {k8sPodUID, `,"holder_identity":"manual"`, "holder_identity requires an explicit kubeconfig"},
+		"empty holder":  {k8sPodUID, `,"holder_identity":""`, "holder_identity requires an explicit kubeconfig"},
+		"wrong Lease":   {k8sPodUID, `,"lease_name":"multica-sandbox-another-daemon"`, "lease_name must match"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("POD_UID", tc.uid)
+			block := strings.TrimSuffix(k8sBlock, "}") + tc.options + "}"
+			_, err := ReadConfig(writeK8sConfig(t, `"opencode":{},`+block))
+			if err == nil || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("lease config error = %v, want %q", err, tc.message)
+			}
+		})
+	}
+}
+
 func TestRunKubernetesTakesLeaseBeforeReconcileAndScopesState(t *testing.T) {
 	t.Setenv("PATH", t.TempDir()) // No Docker or external commands are available.
-	t.Setenv("POD_UID", "fixture-pod-uid")
+	t.Setenv("POD_UID", k8sPodUID)
 	api := &startupAPI{t: t}
 	server := httptest.NewServer(http.HandlerFunc(api.serve))
 	defer server.Close()
@@ -172,7 +193,7 @@ func (a *startupAPI) acquire(w http.ResponseWriter, r *http.Request) {
 	}
 	obj, _, err := scheme.Codecs.UniversalDeserializer().Decode(data, nil, nil)
 	lease, ok := obj.(*v1.Lease)
-	if err != nil || !ok || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "fixture-pod-uid" || r.Method != http.MethodPost {
+	if err != nil || !ok || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != k8sPodUID || r.Method != http.MethodPost {
 		a.t.Errorf("invalid Lease create: %v, %v", lease, err)
 		w.WriteHeader(http.StatusBadRequest)
 		return

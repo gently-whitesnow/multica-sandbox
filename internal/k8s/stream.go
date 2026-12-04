@@ -16,6 +16,9 @@ func (r *run) Stream(ctx context.Context, args []string, env map[string]string, 
 }
 
 func (r *run) StreamStderr(ctx context.Context, args []string, env map[string]string, stderr io.Writer, converse func(io.Writer, io.Reader) error) error {
+	if err := r.backend.leader.Err(); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -28,17 +31,16 @@ func (r *run) StreamStderr(ctx context.Context, args []string, env map[string]st
 		defer sink.close()
 		stderr = sink
 	}
-	// The adapter receives cancellation on ctx while its protocol can still
-	// exchange messages on the detached transport.
-	err, failed := stream(ctx, exitGrace, header, converse, func(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
+	// Task cancellation allows protocol exchange while the Lease is held.
+	err, failed := stream(ctx, r.backend.leader, exitGrace, header, converse, func(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
 		return r.call(ctx, command, stdin, stdout, stderr)
 	})
 	return r.execFailure(ctx, err, failed)
 }
 
-func stream(ctx context.Context, grace time.Duration, header []byte, converse func(io.Writer, io.Reader) error,
+func stream(ctx, leader context.Context, grace time.Duration, header []byte, converse func(io.Writer, io.Reader) error,
 	execute func(context.Context, io.Reader, io.Writer) error) (error, bool) {
-	transport, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	transport, cancel := context.WithCancel(leader)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() {
 		timer := time.AfterFunc(grace, cancel)

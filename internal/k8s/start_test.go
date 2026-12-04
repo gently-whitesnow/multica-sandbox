@@ -1,8 +1,10 @@
 package k8s
 
 import (
+	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -136,24 +138,102 @@ func assertSuperseded(t *testing.T, f *fixture, old session) {
 	}
 }
 
-func TestImagePullDeadlinePreservesBoundDisk(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFixture(t)
-		s := seedSession(t, f, issueWorkdir, "seed", true)
-		f.beforePod = func(p *v1.Pod) {
-			p.Status = v1.PodStatus{Phase: v1.PodPending, ContainerStatuses: []v1.ContainerStatus{{
-				Name: agentContainer, State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
-			}}}
+func TestUnconfirmedStartupTimeoutPreservesBoundDisk(t *testing.T) {
+	for reason, message := range map[string]string{
+		"ContainerCreating": "container setup in progress",
+		"ImagePullBackOff":  "container image pull failed",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t)
+				s := seedSession(t, f, issueWorkdir, "seed", true)
+				f.beforePod = func(p *v1.Pod) {
+					p.Spec.NodeName = "available-node"
+					p.Status = v1.PodStatus{Phase: v1.PodPending, ContainerStatuses: []v1.ContainerStatus{{
+						Name: agentContainer, State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: reason}},
+					}}}
+				}
+				_, err := f.Start(t.Context(), "attempt", issueWorkdir)
+				requireTransient(t, err)
+				if !strings.Contains(err.Error(), message) {
+					t.Fatalf("startup result = %v, want %q", err, message)
+				}
+				assertWorkdirPreserved(t, f, s)
+			})
+		})
+	}
+}
+
+func TestUnschedulableRequiresVolumeOrNodeEvidence(t *testing.T) {
+	for message, want := range map[string]bool{
+		"node(s) didn't match PersistentVolume's node affinity":      true,
+		"node(s) had untolerated taint node.kubernetes.io/not-ready": true,
+		"node(s) didn't match Pod's node affinity/selector":          false,
+		"pod has unbound immediate PersistentVolumeClaims":           false,
+	} {
+		p := &v1.Pod{Status: v1.PodStatus{Conditions: []v1.PodCondition{{
+			Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable, Message: message,
+		}}}}
+		if _, storage := pendingReason(p); storage != want {
+			t.Errorf("storage evidence for %q = %t, want %t", message, storage, want)
 		}
-		_, err := f.Start(t.Context(), "attempt", issueWorkdir)
-		var deadline *startupDeadline
-		if !errors.As(err, &deadline) || deadline.storage || deadline.state != "container image pull failed" {
-			t.Fatalf("startup result = %v", err)
-		}
-		if p := f.pvc(t.Context(), s.name); p.Annotations[activeKey] != "" || p.Annotations[supersededKey] != "" {
-			t.Fatal("image failure changed generation ownership")
-		}
+	}
+}
+
+func TestWorkdirListDeadlinePreservesBoundDisk(t *testing.T) {
+	f := newFixture(t)
+	s := seedSession(t, f, issueWorkdir, "seed", true)
+	f.dynamic.PrependReactor("list", "sandboxes", func(clienttest.Action) (bool, runtime.Object, error) {
+		return true, nil, context.DeadlineExceeded
 	})
+	_, err := f.Start(t.Context(), "attempt", issueWorkdir)
+	requireTransient(t, err)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("workdir List error = %v", err)
+	}
+	assertWorkdirPreserved(t, f, s)
+}
+
+func assertWorkdirPreserved(t *testing.T, f *fixture, old session) {
+	t.Helper()
+	p := f.pvc(t.Context(), old.name)
+	if p.Annotations[activeKey] != "" || p.Annotations[supersededKey] != "" ||
+		p.Annotations[workdirKey] != old.workdir || p.Labels[generationLabel] != old.generation {
+		t.Fatalf("startup failure changed the retained generation: %v", p.Annotations)
+	}
+	claims, err := f.pvcs().List(t.Context(), metav1.ListOptions{})
+	if len(must(t, claims, err).Items) != 1 {
+		t.Fatal("startup failure created another generation")
+	}
+	pods, err := f.core.Pods(f.config.Namespace).List(t.Context(), metav1.ListOptions{})
+	if len(must(t, pods, err).Items) != 0 {
+		t.Fatal("startup failure left a Pod behind")
+	}
+}
+
+func TestTerminalNodeLostReplacesBoundDisk(t *testing.T) {
+	f := newFixture(t)
+	old := seedSession(t, f, issueWorkdir, "seed", true)
+	f.beforePod = func(p *v1.Pod) {
+		if p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName == old.name {
+			p.Status = v1.PodStatus{Phase: v1.PodFailed, Reason: "NodeLost"}
+		}
+	}
+	started, err := f.Start(t.Context(), "attempt", issueWorkdir)
+	r := must(t, started, err).(*run)
+	id, reused := r.Workdir()
+	if id == "" || reused || id == old.workdir || r.session.generation != "2" {
+		t.Fatalf("NodeLost workdir = %q, reused=%t, generation=%s", id, reused, r.session.generation)
+	}
+	assertSuperseded(t, f, old)
+}
+
+func requireTransient(t *testing.T, err error) {
+	t.Helper()
+	var rejected *execution.RejectedError
+	if !errors.As(err, &rejected) || !rejected.Transient() {
+		t.Fatalf("expected transient rejection, got %v", err)
+	}
 }
 
 func TestSandboxRemovalUsesUIDAndToleratesRace(t *testing.T) {

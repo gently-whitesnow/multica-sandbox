@@ -33,13 +33,15 @@ conditionally by UID and keep referenced PVCs until the backing Pods are gone.
 
 Use `pods/exec` with WebSocket, falling back to SPDY only after a rejected upgrade.
 The installed helper receives sensitive env values in an initial stdin frame.
-Keep the ACP streams separate and allow ten seconds for protocol cancellation.
+Keep the ACP streams separate and allow ten seconds for task protocol cancellation.
+Lease loss cancels exec transports immediately.
 
 ### Configuration
 
-The namespaced service account is used in-cluster. An external controller can
-supply `kubernetes.kubeconfig`. The Lease name defaults to
-`multica-sandbox-<daemon>` and the holder identity to `POD_UID` or the hostname.
+In-cluster controllers use the namespaced service account and the Pod UUID from
+`POD_UID`. The Lease name is `multica-sandbox-<daemon>`. An external controller can
+supply `kubernetes.kubeconfig` and set `holder_identity`, which otherwise uses
+`POD_UID` or the hostname.
 The default local admission cap is one active attempt. Set
 `kubernetes.max_concurrent` explicitly to zero to defer concurrency to Multica.
 

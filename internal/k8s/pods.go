@@ -14,12 +14,13 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
-type startupDeadline struct {
-	state   string
+type startupFailure struct {
+	err     error
 	storage bool
 }
 
-func (e *startupDeadline) Error() string { return "Sandbox startup timed out: " + e.state }
+func (e *startupFailure) Error() string { return e.err.Error() }
+func (e *startupFailure) Unwrap() error { return e.err }
 
 func (r *run) waitWorkdir(ctx context.Context) error {
 	b := r.backend
@@ -28,7 +29,7 @@ func (r *run) waitWorkdir(ctx context.Context) error {
 		return !live[r.session.name], err
 	})
 	if errors.Is(err, context.DeadlineExceeded) {
-		return &startupDeadline{"workdir still referenced by the previous attempt", true}
+		return fmt.Errorf("waiting for the previous attempt to release its workdir: %w", err)
 	}
 	return err
 }
@@ -50,27 +51,31 @@ func (r *run) ownedPod(ctx context.Context) (*v1.Pod, error) {
 }
 
 func (r *run) waitReady(ctx context.Context) error {
-	state := &startupDeadline{state: "waiting for Sandbox Pod"}
+	state := "waiting for Sandbox Pod"
+	var storage bool
 	err := wait.PollUntilContextCancel(ctx, r.backend.poll, true, func(ctx context.Context) (bool, error) {
 		p, err := r.ownedPod(ctx)
 		if apierrors.IsNotFound(err) {
+			state, storage = "waiting for Sandbox Pod", false
 			return false, nil
 		}
 		if err != nil {
+			storage = false
 			return false, err
 		}
 		if p.DeletionTimestamp != nil || p.Status.Phase == v1.PodFailed || p.Status.Phase == v1.PodSucceeded {
-			return false, r.podFailure(p)
+			err, storage := r.podFailure(p)
+			return false, &startupFailure{err: err, storage: storage}
 		}
 		if readyAgent(p) {
 			r.podID = p.UID
 			return true, nil
 		}
-		state.state, state.storage = pendingReason(p)
+		state, storage = pendingReason(p)
 		return false, nil
 	})
 	if errors.Is(err, context.DeadlineExceeded) {
-		return state
+		return &startupFailure{err: fmt.Errorf("Sandbox startup timed out: %s: %w", state, err), storage: storage}
 	}
 	return err
 }
@@ -84,32 +89,38 @@ func readyAgent(p *v1.Pod) bool {
 }
 
 func pendingReason(p *v1.Pod) (string, bool) {
+	switch p.Status.Reason {
+	case "NodeLost":
+		return "Pod node unavailable", true
+	case "FailedMount", "FailedAttachVolume":
+		return "Pod volume mount failed", true
+	}
 	for _, c := range p.Status.Conditions {
 		if c.Type == v1.PodScheduled && c.Reason == v1.PodReasonUnschedulable {
 			msg := strings.ToLower(c.Message)
-			return "Pod Unschedulable", strings.Contains(msg, "volume") || strings.Contains(msg, "node affinity") ||
+			return "Pod Unschedulable", strings.Contains(msg, "volume node affinity") ||
+				strings.Contains(msg, "persistentvolume's node affinity") ||
 				strings.Contains(msg, "node.kubernetes.io/unreachable") || strings.Contains(msg, "node.kubernetes.io/not-ready")
 		}
 	}
-	if p.Status.Reason == "NodeLost" || p.Status.Phase == v1.PodUnknown {
-		return "Pod node unavailable", true
-	}
+	const notReady = "container not ready"
+	state := notReady
 	for _, s := range slices.Concat(p.Status.InitContainerStatuses, p.Status.ContainerStatuses) {
 		if s.State.Waiting == nil {
 			continue
 		}
 		switch s.State.Waiting.Reason {
 		case "ImagePullBackOff", "ErrImagePull", "ErrImageNeverPull", "InvalidImageName":
-			return "container image pull failed", false
+			state = "container image pull failed"
 		case "FailedMount", "FailedAttachVolume":
 			return "Pod volume mount failed", true
 		case "ContainerCreating":
-			// Kubelet normally exposes FailedMount through Events. Without Events
-			// RBAC, an assigned Pod stuck before setup is the mount signal.
-			return "waiting for Pod volume mounts or container setup", p.Spec.NodeName != ""
+			if state == notReady {
+				state = "container setup in progress"
+			}
 		}
 	}
-	return "container not ready", false
+	return state, false
 }
 
 func (r *run) waitPodExit(ctx context.Context) error {
@@ -122,16 +133,17 @@ func (r *run) waitPodExit(ctx context.Context) error {
 		case v1.PodSucceeded:
 			return true, nil
 		case v1.PodFailed:
-			return false, r.podFailure(p)
+			err, _ := r.podFailure(p)
+			return false, err
 		}
 		return false, nil
 	})
 }
 
-func (r *run) podFailure(p *v1.Pod) error {
-	if oom := podOOM(p); oom {
-		return &execution.OOMError{Peak: -1, Limit: -1}
+func (r *run) podFailure(p *v1.Pod) (error, bool) {
+	state, storage := pendingReason(p)
+	if podOOM(p) {
+		return &execution.OOMError{Peak: -1, Limit: -1}, storage
 	}
-	state, _ := pendingReason(p)
-	return &execution.HostFailure{Message: "Sandbox Pod stopped: " + state}
+	return &execution.HostFailure{Message: "Sandbox Pod stopped: " + state}, storage
 }

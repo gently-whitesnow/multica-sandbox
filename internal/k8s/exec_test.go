@@ -112,40 +112,106 @@ func TestCaptureCapsStdoutAndRejectsInvalidEnv(t *testing.T) {
 
 func TestStreamAllowsProtocolCancelForTenSeconds(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
+		f := newFixture(t)
+		r := episodicRun(t, f)
+		task, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		connected, canceled := make(chan struct{}), make(chan time.Time, 1)
+		connected := make(chan struct{})
+		canceled := make(chan time.Time, 1)
+		f.exec = func(transport context.Context, _ string, cmd []string, stdin io.Reader, _, _ io.Writer) error {
+			if cmd[0] != helper {
+				return errors.New("memory unavailable")
+			}
+			close(connected)
+			reader := bufio.NewReader(stdin)
+			_, _ = reader.ReadBytes('\n')
+			body, err := io.ReadAll(reader)
+			if err != nil || string(body) != "session/cancel" {
+				t.Errorf("protocol cancel = %q, %v", body, err)
+			}
+			<-transport.Done()
+			canceled <- time.Now()
+			return transport.Err()
+		}
 		result := make(chan error, 1)
 		go func() {
-			err, _ := stream(ctx, exitGrace, nil, func(stdin io.Writer, _ io.Reader) error {
-				<-ctx.Done()
+			result <- r.Stream(task, []string{"opencode", "acp"}, nil, func(stdin io.Writer, _ io.Reader) error {
+				<-task.Done()
 				_, err := io.WriteString(stdin, "session/cancel")
 				return err
-			}, func(transport context.Context, stdin io.Reader, _ io.Writer) error {
-				close(connected)
-				body, err := io.ReadAll(stdin)
-				if err != nil || string(body) != "session/cancel" {
-					t.Errorf("protocol cancel = %q, %v", body, err)
-				}
-				<-transport.Done()
-				canceled <- time.Now()
-				return transport.Err()
 			})
-			result <- err
 		}()
 		<-connected
 		now := time.Now()
 		cancel()
-		<-result
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("task cancellation returned %v", err)
+		}
 		if elapsed := (<-canceled).Sub(now); elapsed != 10*time.Second {
 			t.Fatalf("exec canceled after %s", elapsed)
 		}
 	})
 }
 
+func TestLeaderLossStopsActiveAndRejectsNewExec(t *testing.T) {
+	for _, streaming := range []bool{true, false} {
+		name := "direct"
+		if streaming {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { verifyLeaderExecCancellation(t, streaming) })
+		})
+	}
+}
+
+func verifyLeaderExecCancellation(t *testing.T, streaming bool) {
+	t.Helper()
+	f := newFixture(t)
+	leader, loseLease := context.WithCancel(t.Context())
+	defer loseLease()
+	f.leader = leader
+	r := episodicRun(t, f)
+	connected, stopped := make(chan struct{}), make(chan time.Time, 1)
+	f.exec = func(ctx context.Context, _ string, _ []string, _ io.Reader, _, _ io.Writer) error {
+		close(connected)
+		<-ctx.Done()
+		stopped <- time.Now()
+		return ctx.Err()
+	}
+	result := make(chan error, 1)
+	go func() {
+		ctx := context.Background()
+		if streaming {
+			result <- r.Stream(ctx, []string{"opencode", "acp"}, nil, func(_ io.Writer, stdout io.Reader) error {
+				_, err := io.Copy(io.Discard, stdout)
+				return err
+			})
+		} else {
+			result <- r.call(ctx, []string{"true"}, nil, nil, nil)
+		}
+	}()
+	<-connected
+	now := time.Now()
+	loseLease()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Lease cancellation returned %v", err)
+	}
+	if elapsed := (<-stopped).Sub(now); elapsed != 0 {
+		t.Fatalf("Lease cancellation delayed exec shutdown by %s", elapsed)
+	}
+	f.coreFake.ClearActions()
+	if err := r.call(context.Background(), []string{"opencode", "export"}, nil, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("exec after Lease loss returned %v", err)
+	}
+	if actions := f.coreFake.Actions(); len(actions) != 0 {
+		t.Fatalf("exec after Lease loss reached Kubernetes: %v", actions)
+	}
+}
+
 func TestStreamCallbackErrorIsPreserved(t *testing.T) {
 	want := errors.New("ACP failed")
-	err, failed := stream(t.Context(), exitGrace, nil, func(io.Writer, io.Reader) error { return want },
+	err, failed := stream(t.Context(), t.Context(), exitGrace, nil, func(io.Writer, io.Reader) error { return want },
 		func(_ context.Context, stdin io.Reader, _ io.Writer) error {
 			_, err := io.Copy(io.Discard, stdin)
 			return err
