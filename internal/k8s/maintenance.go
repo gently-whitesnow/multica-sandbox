@@ -72,7 +72,12 @@ func (b *Backend) ownsClaim(p *v1.PersistentVolumeClaim) bool {
 		len(p.OwnerReferences) == 0 && p.Annotations[workdirKey] != ""
 }
 
-func (b *Backend) liveClaims(ctx context.Context) (map[string]bool, error) {
+type claimReferences struct {
+	nodeLostPod bool
+	otherPod    bool
+}
+
+func (b *Backend) liveClaims(ctx context.Context) (map[string]claimReferences, error) {
 	sandboxes, err := b.sandboxAPI().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, err
@@ -81,7 +86,7 @@ func (b *Backend) liveClaims(ctx context.Context) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	live := map[string]bool{}
+	live := map[string]claimReferences{}
 	for _, s := range sandboxes.Items {
 		volumes, _, err := unstructured.NestedSlice(s.Object, "spec", "podTemplate", "spec", "volumes")
 		if err != nil {
@@ -91,16 +96,20 @@ func (b *Backend) liveClaims(ctx context.Context) (map[string]bool, error) {
 			if volume, ok := item.(map[string]any); ok {
 				claim, _, _ := unstructured.NestedString(volume, "persistentVolumeClaim", "claimName")
 				if claim != "" {
-					live[claim] = true
+					live[claim] = claimReferences{}
 				}
 			}
 		}
 	}
 	for _, pod := range pods.Items {
-		// A terminating Pod on an unreachable node may still write to its old disk.
+		lost := pod.Status.Reason == "NodeLost" && (pod.DeletionTimestamp != nil || pod.Status.Phase == v1.PodFailed)
 		for _, volume := range pod.Spec.Volumes {
 			if volume.PersistentVolumeClaim != nil {
-				live[volume.PersistentVolumeClaim.ClaimName] = true
+				claim := volume.PersistentVolumeClaim.ClaimName
+				refs := live[claim]
+				refs.nodeLostPod = refs.nodeLostPod || lost
+				refs.otherPod = refs.otherPod || !lost
+				live[claim] = refs
 			}
 		}
 	}
@@ -164,7 +173,7 @@ func (b *Backend) Collect(ctx context.Context, cfg Retention) error {
 	return nil
 }
 
-func (b *Backend) collectionPlan(ctx context.Context, cfg Retention, claims []v1.PersistentVolumeClaim, live map[string]bool) ([]idleClaim, int, error) {
+func (b *Backend) collectionPlan(ctx context.Context, cfg Retention, claims []v1.PersistentVolumeClaim, live map[string]claimReferences) ([]idleClaim, int, error) {
 	now := b.now()
 	var idle []idleClaim
 	issues := map[string][]string{}
@@ -175,7 +184,8 @@ func (b *Backend) collectionPlan(ctx context.Context, cfg Retention, claims []v1
 			continue
 		}
 		kept++
-		if live[p.Name] || p.Annotations[activeKey] != "" {
+		// Even a Pod on a lost node can still write to its old disk.
+		if _, referenced := live[p.Name]; referenced || p.Annotations[activeKey] != "" {
 			continue
 		}
 		a := p.Annotations

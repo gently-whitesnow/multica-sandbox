@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
@@ -26,7 +27,14 @@ func (r *run) waitWorkdir(ctx context.Context) error {
 	b := r.backend
 	err := wait.PollUntilContextCancel(ctx, b.poll, true, func(ctx context.Context) (bool, error) {
 		live, err := b.liveClaims(ctx)
-		return !live[r.session.name], err
+		if err != nil {
+			return false, err
+		}
+		refs, referenced := live[r.session.name]
+		if refs.nodeLostPod && !refs.otherPod {
+			return false, &startupFailure{err: fmt.Errorf("previous Pod lost its node while holding the workdir"), storage: true}
+		}
+		return !referenced, nil
 	})
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("waiting for the previous attempt to release its workdir: %w", err)
@@ -97,10 +105,7 @@ func pendingReason(p *v1.Pod) (string, bool) {
 	}
 	for _, c := range p.Status.Conditions {
 		if c.Type == v1.PodScheduled && c.Reason == v1.PodReasonUnschedulable {
-			msg := strings.ToLower(c.Message)
-			return "Pod Unschedulable", strings.Contains(msg, "volume node affinity") ||
-				strings.Contains(msg, "persistentvolume's node affinity") ||
-				strings.Contains(msg, "node.kubernetes.io/unreachable") || strings.Contains(msg, "node.kubernetes.io/not-ready")
+			return "Pod Unschedulable", schedulingStorageFailure(c.Message)
 		}
 	}
 	const notReady = "container not ready"
@@ -121,6 +126,30 @@ func pendingReason(p *v1.Pod) (string, bool) {
 		}
 	}
 	return state, false
+}
+
+func schedulingStorageFailure(message string) bool {
+	msg := strings.ToLower(message)
+	if strings.Contains(msg, "insufficient ") || strings.Contains(msg, "too many pods") || strings.Contains(msg, "exceeded quota") {
+		return false
+	}
+	if strings.Contains(msg, "node.kubernetes.io/unreachable") || strings.Contains(msg, "node.kubernetes.io/not-ready") ||
+		strings.Contains(msg, "node(s) were unschedulable") || strings.Contains(msg, "node.kubernetes.io/unschedulable") {
+		return true
+	}
+
+	// A volume affinity error must explain every rejected node. A partial
+	// mismatch leaves open the possibility that the node holding the PV is healthy.
+	nodes, reasons, ok := strings.Cut(msg, " nodes are available: ")
+	total, err := strconv.Atoi(strings.TrimPrefix(nodes, "0/"))
+	if !ok || !strings.HasPrefix(nodes, "0/") || err != nil || total < 1 {
+		return false
+	}
+	reasons, _, _ = strings.Cut(reasons, ". preemption:")
+	count, reason, _ := strings.Cut(reasons, " ")
+	rejected, err := strconv.Atoi(count)
+	return err == nil && rejected == total && !strings.Contains(reason, ",") &&
+		(strings.Contains(reason, "volume node affinity") || strings.Contains(reason, "persistentvolume's node affinity"))
 }
 
 func (r *run) waitPodExit(ctx context.Context) error {

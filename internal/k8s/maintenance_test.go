@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
@@ -87,10 +88,7 @@ func gcClaims(t *testing.T, f *fixture) map[string]session {
 	_, err = f.sandboxAPI().Create(t.Context(), must(t, obj, err), metav1.CreateOptions{})
 	checkOK(t, err)
 	// The API may still retain a terminating Pod after deleting the Sandbox.
-	p := readyPod(f.config.Namespace, "terminating", "old-sandbox")
-	p.Spec.Volumes = []v1.Volume{{VolumeSource: v1.VolumeSource{
-		PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: claims["pod"].name},
-	}}}
+	p := podWithWorkdir(f, "terminating", claims["pod"].name)
 	_, err = f.core.Pods(p.Namespace).Create(t.Context(), p, metav1.CreateOptions{})
 	checkOK(t, err)
 	return claims
@@ -124,4 +122,63 @@ func TestCollectionConflictLeavesPVC(t *testing.T) {
 	})
 	checkOK(t, f.Collect(t.Context(), Retention{TTL: -time.Second, Max: 12}))
 	_ = f.pvc(t.Context(), p.name)
+}
+
+func TestTerminatingNodeLostPodAllowsFallbackAndProtectsPVC(t *testing.T) {
+	f := newFixture(t)
+	old := seedSession(t, f, issueWorkdir, "seed", true)
+	pod := podWithWorkdir(f, "old-pod", old.name)
+	deleting := metav1.NewTime(f.now())
+	pod.DeletionTimestamp = &deleting
+	pod.Status.Reason = "NodeLost"
+	_, err := f.core.Pods(pod.Namespace).Create(t.Context(), pod, metav1.CreateOptions{})
+	checkOK(t, err)
+
+	started, err := f.Start(t.Context(), "next", issueWorkdir)
+	r := must(t, started, err).(*run)
+	if id, reused := r.Workdir(); id == "" || id == old.workdir || reused || r.session.generation != "2" {
+		t.Fatalf("replacement workdir = %q, reused=%t, generation=%s", id, reused, r.session.generation)
+	}
+	assertSuperseded(t, f, old)
+
+	f.now = func() time.Time { return deleting.Add(73 * time.Hour) }
+	cfg := Retention{TTL: 72 * time.Hour, Grace: 24 * time.Hour, Max: 1}
+	deleted := observeGC(t, f, nil)
+	checkOK(t, f.Collect(t.Context(), cfg))
+	if len(*deleted) != 0 {
+		t.Fatalf("GC attempted to delete referenced PVCs: %v", *deleted)
+	}
+	checkOK(t, f.core.Pods(pod.Namespace).Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
+	checkOK(t, f.Collect(t.Context(), cfg))
+	if !reflect.DeepEqual(*deleted, []string{old.name}) {
+		t.Fatalf("GC after Pod removal deleted %v, want %s", *deleted, old.name)
+	}
+}
+
+func TestHealthyPodBlocksFallbackFromNodeLostPod(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		old := seedSession(t, f, issueWorkdir, "seed", true)
+		pods := f.core.Pods(f.config.Namespace)
+		lost := podWithWorkdir(f, "lost-pod", old.name)
+		lost.Status = v1.PodStatus{Phase: v1.PodFailed, Reason: "NodeLost"}
+		_, err := pods.Create(t.Context(), lost, metav1.CreateOptions{})
+		checkOK(t, err)
+		_, err = pods.Create(t.Context(), podWithWorkdir(f, "healthy-pod", old.name), metav1.CreateOptions{})
+		checkOK(t, err)
+
+		_, err = f.Start(t.Context(), "next", issueWorkdir)
+		requireTransient(t, err)
+		if p := f.pvc(t.Context(), old.name); p.Annotations[supersededKey] != "" || p.Annotations[activeKey] != "" {
+			t.Fatalf("generation changed while healthy Pod references it: %v", p.Annotations)
+		}
+	})
+}
+
+func podWithWorkdir(f *fixture, name, claim string) *v1.Pod {
+	p := readyPod(f.config.Namespace, name, "previous-sandbox")
+	p.Spec.Volumes = []v1.Volume{{Name: "workdir", VolumeSource: v1.VolumeSource{
+		PersistentVolumeClaim: &v1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+	}}}
+	return p
 }
