@@ -23,11 +23,20 @@ type Config struct {
 	Issuer      IssuerConfig      `json:"issuer"`
 	TokenSource TokenSourceConfig `json:"token_source,omitempty"`
 	// AgentEnv reads EnvClientID and EnvClientSecret from the claim's agent custom_env first.
-	AgentEnv     bool            `json:"agent_env,omitempty"`
-	Bindings     []Binding       `json:"bindings,omitempty"`
-	External     *ExternalConfig `json:"external,omitempty"`
-	HTTPServices []HTTPService   `json:"http_services,omitempty"`
+	AgentEnv      bool            `json:"agent_env,omitempty"`
+	Bindings      []Binding       `json:"bindings,omitempty"`
+	External      *ExternalConfig `json:"external,omitempty"`
+	HTTPServices  []HTTPService   `json:"http_services,omitempty"`
+	MCPRecipients []MCPRecipient  `json:"mcp_recipients,omitempty"`
 }
+
+// MCPRecipient restricts managed MCP credentials to an exact agent and endpoint.
+type MCPRecipient struct {
+	WorkspaceID string `json:"workspace_id"`
+	AgentID     string `json:"agent_id"`
+	URL         string `json:"url"`
+}
+
 type IssuerConfig struct {
 	URL           string `json:"url"`
 	TokenURL      string `json:"token_url"`

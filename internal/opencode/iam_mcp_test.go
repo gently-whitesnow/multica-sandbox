@@ -197,3 +197,53 @@ func TestIAMScopeStaysWithSelectedEndpointOnRefresh(t *testing.T) {
 		t.Fatal("issuer refusal retried or dropped the selected scope")
 	}
 }
+
+func TestManagedRecipientPolicyIsCheckedAtDelivery(t *testing.T) {
+	const (
+		server   = "https://tasks.example.test"
+		target   = "https://tools.example.test/mcp"
+		unlisted = "https://other.example.test/mcp"
+	)
+	task := safeTask()
+	service, err := identity.New(identity.Config{
+		Version: 1, AgentEnv: true,
+		Issuer: identity.IssuerConfig{
+			URL: "https://issuer.example.test", TokenURL: "https://issuer.example.test/token",
+			JWKSURL: "https://issuer.example.test/keys",
+		},
+		MCPRecipients: []identity.MCPRecipient{{WorkspaceID: task.WorkspaceID, AgentID: task.AgentID, URL: target}},
+	}, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &running{
+		adapter: &Adapter{Server: server, Issuer: service}, task: task,
+		connections: map[string]Remote{
+			"allowed":   {URL: target, identity: true},
+			"unlisted":  {URL: unlisted, identity: true},
+			"anonymous": {URL: unlisted},
+			"static":    {URL: unlisted, headers: map[string]string{"Authorization": "Bearer static"}},
+		},
+		anonymous: map[string]bool{"anonymous": true, "static": true},
+		tokens: map[string]identity.AccessToken{
+			"allowed":  identity.NewAccessToken("fixture", time.Now().Add(time.Minute)),
+			"unlisted": identity.NewAccessToken("fixture", time.Now().Add(time.Minute)),
+		},
+	}
+	if allowed, err := r.mcpUpstream("allowed"); err != nil || allowed.bearer != "fixture" {
+		t.Fatal("approved callback did not acquire the existing bearer", err)
+	}
+	if _, err := r.mcpUpstream("unlisted"); err != relay.ErrPolicy {
+		t.Fatal("relay allowed a cached bearer for an unlisted endpoint", err)
+	}
+	if entry, err := r.mcpUpstream("anonymous"); err != nil || entry.bearer != "" {
+		t.Fatal("anonymous route changed", err)
+	}
+	if entry, err := r.mcpUpstream("static"); err != nil || entry.header.Get("Authorization") != "Bearer static" || entry.bearer != "" {
+		t.Fatal("static route changed", err)
+	}
+	r.task.AgentID = "99999999-9999-9999-9999-999999999999"
+	if _, err := r.mcpUpstream("allowed"); err != relay.ErrPolicy {
+		t.Fatal("relay allowed a cached bearer for an unlisted agent", err)
+	}
+}

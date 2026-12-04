@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gently-whitesnow/multica-sandbox/internal/identity"
 	"github.com/gently-whitesnow/multica-sandbox/internal/relay"
 )
 
@@ -119,6 +120,16 @@ func (r *running) mcpUpstream(name string) (mcpTarget, error) {
 	u, err := url.Parse(connection.URL)
 	if !ok || err != nil {
 		return mcpTarget{}, relay.ErrPolicy
+	}
+	if connection.identity && r.adapter != nil {
+		if policy, ok := r.adapter.Issuer.(interface {
+			AllowsMCP(identity.Ref, string) bool
+		}); ok {
+			ref := identity.Ref{Server: r.adapter.Server, WorkspaceID: r.task.WorkspaceID, AgentID: r.task.AgentID}
+			if !policy.AllowsMCP(ref, connection.URL) {
+				return mcpTarget{}, relay.ErrPolicy
+			}
+		}
 	}
 	if !r.anonymous[name] && time.Until(token.ExpiresAt) <= time.Second {
 		return mcpTarget{}, relay.ErrUpstreamCredential
