@@ -25,7 +25,7 @@ func (r *run) replace(ctx context.Context, attempt string, w execution.Workdir, 
 		return nil, next.rollbackReplacement(r.session, err)
 	}
 	var err error
-	next.session, err = b.createSession(ctx, next.name, r.session.key, w, r.session.nextGeneration)
+	next.session, err = b.createSession(ctx, next.name, r.session.key, w, r.session.nextGeneration, true)
 	if err != nil {
 		var rejected *execution.RejectedError
 		if !errors.Is(err, errSessionBusy) && !errors.As(err, &rejected) {
@@ -40,6 +40,9 @@ func (r *run) replace(ctx context.Context, attempt string, w execution.Workdir, 
 			return nil, err
 		}
 		return nil, next.rollbackReplacement(r.session, err)
+	}
+	if err := next.recordReady(ctx, true); err != nil {
+		return nil, err
 	}
 	if err := b.finishReplacement(ctx, r.session, next.name, true); err != nil {
 		return nil, err
@@ -91,12 +94,10 @@ func (b *Backend) discardCandidate(ctx context.Context, s session, attempt strin
 		if err != nil {
 			return err
 		}
-		if p.UID != s.uid || !b.ownsClaim(p) || p.Annotations[activeKey] != attempt {
+		if p.UID != s.uid || !b.ownsClaim(p) || p.Annotations[activeKey] != attempt || !provisional(p) {
 			return fmt.Errorf("candidate PVC changed before deletion")
 		}
-		err = b.pvcs().Delete(ctx, p.Name, metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: &p.UID, ResourceVersion: &p.ResourceVersion},
-		})
+		err = b.deleteClaim(ctx, p)
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -104,17 +105,15 @@ func (b *Backend) discardCandidate(ctx context.Context, s session, attempt strin
 	})
 }
 
-// Reconcile has deleted the previous leader's Sandboxes. A remaining
-// reservation means it never committed the candidate for use by an agent.
+// A reservation may outlive candidate promotion if the leader stopped before
+// retiring its predecessor. Finish that commit before clearing active attempts.
 func (b *Backend) reconcileReplacement(ctx context.Context, old *v1.PersistentVolumeClaim, claims []v1.PersistentVolumeClaim) error {
 	attempt := old.Annotations[replacementKey]
 	for i := range claims {
 		p := &claims[i]
 		if p.UID != old.UID && p.Labels[sessionLabel] == old.Labels[sessionLabel] &&
-			p.Annotations[activeKey] == attempt && b.ownsClaim(p) {
-			if err := b.discardCandidate(ctx, sessionFrom(p, false), attempt); err != nil {
-				return err
-			}
+			p.Annotations[activeKey] == attempt && b.ownsClaim(p) && !provisional(p) && p.DeletionTimestamp == nil {
+			return b.finishReplacement(ctx, sessionFrom(old, true), attempt, true)
 		}
 	}
 	return b.finishReplacement(ctx, sessionFrom(old, true), attempt, false)

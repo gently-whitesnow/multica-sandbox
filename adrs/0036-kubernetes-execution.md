@@ -27,9 +27,10 @@ Use the template's empty workdir volume for episodic attempts.
 PVC annotations and labels record the conversation, generation, opaque workdir ID,
 last use and active attempt. Resource versions serialize reservations against other
 writers and collection. If a bound workdir prevents startup before the deadline,
-reserve its generation and try a new PVC once. Retire the old generation only
-after the replacement Pod is ready. Failed or interrupted replacements discard
-the candidate and preserve the old workdir. The adapter sees a fresh workdir ID
+reserve its generation and try a provisional PVC once. Confirm scheduling
+evidence against the specific node associated with the bound PVC. Commit the
+candidate after its Pod is ready, then retire the old generation. Reconcile and
+collection remove unreferenced provisional PVCs. The adapter sees a fresh workdir ID
 and reports lost continuity when Multica supplied a prior session. Delete Sandboxes
 conditionally by UID and keep referenced PVCs until the backing Pods are gone.
 
@@ -56,7 +57,9 @@ refused in this mode.
 ## Consequences
 
 The controller needs namespaced rights for the approved template, Sandboxes, Pods,
-exec, PVCs and the named Lease. Kubernetes enforces conditional object changes.
+exec, PVCs and the named Lease. Scheduling-based recovery also uses `get` on
+the individual Node. Denied or inconclusive node lookups preserve the session
+generation. Kubernetes enforces conditional object changes.
 Lease loss cancels the controller's work and closes its relay listeners. Already
 submitted requests and the controller's local outbox can still be affected by
 failover. The platform must provide storage with the intended binding policy and

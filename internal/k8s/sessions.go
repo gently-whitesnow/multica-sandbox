@@ -31,6 +31,9 @@ const (
 	workdirKey      = prefix + "workdir_id"
 	supersededKey   = prefix + "superseded"
 	replacementKey  = prefix + "replacement_attempt"
+	provisionalKey  = prefix + "provisional"
+	lastNodeKey     = prefix + "last_node"
+	selectedNodeKey = "volume.kubernetes.io/selected-node"
 )
 
 var errSessionBusy = errors.New("session workdir is busy")
@@ -38,6 +41,7 @@ var errSessionDeleting = errors.New("session workdir is being deleted")
 
 type session struct {
 	name, key, generation, workdir string
+	nodeName                       string
 	uid                            types.UID
 	reused, bound                  bool
 	nextGeneration                 int64
@@ -63,7 +67,7 @@ func (b *Backend) acquire(ctx context.Context, attempt string, w execution.Workd
 		return session{}, err
 	}
 	if pvc == nil {
-		return b.createSession(ctx, attempt, key, w, generation+1)
+		return b.createSession(ctx, attempt, key, w, generation+1, false)
 	}
 	if pvc.Annotations[activeKey] != "" {
 		return session{}, errSessionBusy
@@ -92,13 +96,18 @@ func (b *Backend) latest(ctx context.Context, key string, w execution.Workdir) (
 	for i := range list.Items {
 		p := &list.Items[i]
 		generation, err := strconv.ParseInt(p.Labels[generationLabel], 10, 64)
+		if err == nil {
+			highest = max(highest, generation)
+		}
+		if provisional(p) {
+			continue
+		}
 		if err != nil || generation <= 0 || !b.validSession(p, key, w) {
 			return nil, 0, fmt.Errorf("invalid session PVC metadata")
 		}
 		if p.Annotations[replacementKey] != "" {
 			return nil, 0, errSessionBusy
 		}
-		highest = max(highest, generation)
 		if generation > highestUsable && p.Annotations[supersededKey] == "" {
 			latest, highestUsable = p, generation
 		}
@@ -123,7 +132,7 @@ func sessionName(key, generation string) string {
 
 func (b *Backend) stamp() string { return b.now().UTC().Format(time.RFC3339Nano) }
 
-func (b *Backend) createSession(ctx context.Context, attempt, key string, w execution.Workdir, generation int64) (session, error) {
+func (b *Backend) createSession(ctx context.Context, attempt, key string, w execution.Workdir, generation int64, candidate bool) (session, error) {
 	gen := strconv.FormatInt(generation, 10)
 	pvc := &v1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: sessionName(key, gen), Namespace: b.config.Namespace,
@@ -134,6 +143,9 @@ func (b *Backend) createSession(ctx context.Context, attempt, key string, w exec
 			AccessModes: []v1.PersistentVolumeAccessMode{v1.ReadWriteOnce},
 			Resources:   v1.VolumeResourceRequirements{Requests: v1.ResourceList{v1.ResourceStorage: b.config.WorkdirSize}},
 		},
+	}
+	if candidate {
+		pvc.Annotations[provisionalKey] = "true"
 	}
 	if b.config.StorageClass != "" {
 		pvc.Spec.StorageClassName = &b.config.StorageClass
@@ -151,9 +163,17 @@ func (b *Backend) createSession(ctx context.Context, attempt, key string, w exec
 	return sessionFrom(pvc, false), nil
 }
 
+func provisional(p *v1.PersistentVolumeClaim) bool {
+	return p.Annotations[provisionalKey] == "true"
+}
+
 func sessionFrom(p *v1.PersistentVolumeClaim, reused bool) session {
+	node := p.Annotations[lastNodeKey]
+	if node == "" {
+		node = p.Annotations[selectedNodeKey]
+	}
 	return session{name: p.Name, key: p.Labels[sessionLabel], generation: p.Labels[generationLabel],
-		workdir: p.Annotations[workdirKey], uid: p.UID, reused: reused, bound: p.Spec.VolumeName != ""}
+		workdir: p.Annotations[workdirKey], nodeName: node, uid: p.UID, reused: reused, bound: p.Spec.VolumeName != ""}
 }
 
 func matching(key, value, key2, value2 string) metav1.ListOptions {

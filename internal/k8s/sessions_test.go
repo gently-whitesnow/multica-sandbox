@@ -19,6 +19,7 @@ func seedSession(t *testing.T, f *fixture, w execution.Workdir, holder string, b
 	if bound {
 		p := f.pvc(t.Context(), s.name)
 		p.Spec.VolumeName = "local-disk"
+		p.Annotations[selectedNodeKey] = "original-node"
 		_, err := f.pvcs().Update(t.Context(), p, metav1.UpdateOptions{})
 		checkOK(t, err)
 	}
@@ -123,10 +124,10 @@ func TestSessionQuotaRefusalLeavesExistingWorkdirsUsable(t *testing.T) {
 func TestSessionSelectsHighestNonSupersededGeneration(t *testing.T) {
 	f := newFixture(t)
 	original := seedSession(t, f, issueWorkdir, "seed", true)
-	s, err := f.createSession(t.Context(), "ready", original.key, issueWorkdir, 2)
+	s, err := f.createSession(t.Context(), "ready", original.key, issueWorkdir, 2, false)
 	ready := must(t, s, err)
 	checkOK(t, f.release(t.Context(), ready, "ready", ""))
-	s, err = f.createSession(t.Context(), "retired", original.key, issueWorkdir, 3)
+	s, err = f.createSession(t.Context(), "retired", original.key, issueWorkdir, 3, false)
 	retired := must(t, s, err)
 	p := f.pvc(t.Context(), retired.name)
 	delete(p.Annotations, activeKey)

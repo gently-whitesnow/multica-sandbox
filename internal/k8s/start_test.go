@@ -154,6 +154,9 @@ func TestK3sFailoverCommitsOnlyAfterReady(t *testing.T) {
 							previous.Annotations[replacementKey] != p.Name {
 							t.Fatalf("old generation changed before candidate readiness: %v", previous.Annotations)
 						}
+						if !provisional(f.pvc(t.Context(), nextName)) {
+							t.Fatal("candidate became eligible before readiness")
+						}
 						if ready {
 							return
 						}
@@ -177,6 +180,9 @@ func TestK3sFailoverCommitsOnlyAfterReady(t *testing.T) {
 					t.Fatalf("committed workdir = %q, reused=%t, session=%+v, deleted=%v", id, reused, r.session, *deleted)
 				}
 				assertSuperseded(t, f, old)
+				if p := f.pvc(t.Context(), nextName); provisional(p) || p.Annotations[lastNodeKey] != "ready-node" {
+					t.Fatalf("candidate readiness was not recorded: %v", p.Annotations)
+				}
 			})
 		})
 	}

@@ -19,6 +19,7 @@ const shutdownGrace = 30 * time.Second
 type run struct {
 	backend    *Backend
 	name       string
+	nodeName   string
 	uid, podID types.UID
 	session    session
 	peak       atomic.Int64
@@ -42,13 +43,17 @@ func (b *Backend) Start(ctx context.Context, attempt string, w execution.Workdir
 	}
 	err = r.start(ctx, template, shutdown)
 	if err == nil {
+		if err := r.recordReady(ctx, false); err != nil {
+			return nil, rejectedStart(err, r.Remove(b.leader))
+		}
 		return r, nil
 	}
 	if b.uncertainStart(err) {
 		return nil, err
 	}
 	var failure *startupFailure
-	if ctx.Err() == nil && r.session.reused && r.session.bound && errors.As(err, &failure) && failure.storage {
+	if ctx.Err() == nil && r.session.reused && r.session.bound && errors.As(err, &failure) && failure.storage &&
+		(!failure.checkNode || b.nodeUnavailable(ctx, r.session.nodeName)) {
 		return r.replace(ctx, attempt, w, template, shutdown)
 	}
 	return nil, rejectedStart(err, r.Remove(b.leader))

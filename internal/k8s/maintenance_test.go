@@ -188,7 +188,7 @@ func TestReconcileDiscardsUncommittedReplacement(t *testing.T) {
 	s, err := f.acquire(t.Context(), "previous", issueWorkdir)
 	old := must(t, s, err)
 	checkOK(t, f.release(t.Context(), old, "previous", "candidate"))
-	_, err = f.createSession(t.Context(), "candidate", old.key, issueWorkdir, 2)
+	_, err = f.createSession(t.Context(), "candidate", old.key, issueWorkdir, 2, true)
 	checkOK(t, err)
 
 	// Both claims must survive an expired TTL and the count limit while the

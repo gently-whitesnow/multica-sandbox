@@ -44,15 +44,43 @@ func (b *Backend) Reconcile(ctx context.Context) error {
 			}
 		}
 	}
-	for _, p := range claims.Items {
-		if !b.ownsClaim(&p) || p.Annotations[activeKey] == "" || p.DeletionTimestamp != nil {
+	return b.reconcileClaims(ctx, claims.Items)
+}
+
+func (b *Backend) reconcileClaims(ctx context.Context, claims []v1.PersistentVolumeClaim) error {
+	var live map[string]claimReferences
+	for i := range claims {
+		p := &claims[i]
+		if !b.ownsClaim(p) || p.DeletionTimestamp != nil {
 			continue
 		}
-		if err := b.reconcileClaim(ctx, &p); err != nil {
-			return err
+		if provisional(p) {
+			if live == nil {
+				var err error
+				live, err = b.liveClaims(ctx)
+				if err != nil {
+					return err
+				}
+			}
+			if _, referenced := live[p.Name]; !referenced {
+				err := b.deleteClaim(ctx, p)
+				if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+					return err
+				}
+			}
+		} else if p.Annotations[activeKey] != "" {
+			if err := b.reconcileClaim(ctx, p); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func (b *Backend) deleteClaim(ctx context.Context, p *v1.PersistentVolumeClaim) error {
+	return b.pvcs().Delete(ctx, p.Name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &p.UID, ResourceVersion: &p.ResourceVersion},
+	})
 }
 
 func (b *Backend) reconcileClaim(ctx context.Context, snapshot *v1.PersistentVolumeClaim) error {
@@ -161,10 +189,7 @@ func (b *Backend) Collect(ctx context.Context, cfg Retention) error {
 		if !c.expired && kept <= cfg.Max {
 			continue
 		}
-		p := c.pvc
-		err := b.pvcs().Delete(ctx, p.Name, metav1.DeleteOptions{
-			Preconditions: &metav1.Preconditions{UID: &p.UID, ResourceVersion: &p.ResourceVersion},
-		})
+		err := b.deleteClaim(ctx, c.pvc)
 		switch {
 		case err == nil || apierrors.IsNotFound(err):
 			if !c.expired {
@@ -185,6 +210,7 @@ func (b *Backend) collectionPlan(ctx context.Context, cfg Retention, claims []v1
 	var idle []idleClaim
 	issues := map[string][]string{}
 	kept := 0
+	replacements := b.activeReplacements(claims)
 	for i := range claims {
 		p := &claims[i]
 		if !b.ownsClaim(p) || p.DeletionTimestamp != nil {
@@ -192,10 +218,19 @@ func (b *Backend) collectionPlan(ctx context.Context, cfg Retention, claims []v1
 		}
 		kept++
 		// Even a Pod on a lost node can still write to its old disk.
-		if _, referenced := live[p.Name]; referenced || p.Annotations[activeKey] != "" || p.Annotations[replacementKey] != "" {
+		if _, referenced := live[p.Name]; referenced {
 			continue
 		}
 		a := p.Annotations
+		if provisional(p) {
+			if !replacements[a[activeKey]] {
+				idle = append(idle, idleClaim{pvc: p, expired: true})
+			}
+			continue
+		}
+		if a[activeKey] != "" || a[replacementKey] != "" {
+			continue
+		}
 		used, err := time.Parse(time.RFC3339Nano, a[lastUsedKey])
 		if err != nil {
 			return nil, 0, fmt.Errorf("invalid session PVC last_used")
@@ -225,6 +260,17 @@ func (b *Backend) collectionPlan(ctx context.Context, cfg Retention, claims []v1
 		return strings.Compare(a.pvc.Name, b.pvc.Name)
 	})
 	return idle, kept, nil
+}
+
+func (b *Backend) activeReplacements(claims []v1.PersistentVolumeClaim) map[string]bool {
+	attempts := map[string]bool{}
+	for i := range claims {
+		p := &claims[i]
+		if attempt := p.Annotations[replacementKey]; attempt != "" && b.ownsClaim(p) && p.DeletionTimestamp == nil {
+			attempts[attempt] = true
+		}
+	}
+	return attempts
 }
 
 func closedSessions(ctx context.Context, cfg Retention, issues map[string][]string) map[string]map[string]time.Time {

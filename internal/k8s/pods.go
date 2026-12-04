@@ -17,9 +17,12 @@ import (
 )
 
 type startupFailure struct {
-	err     error
-	storage bool
+	err       error
+	storage   bool
+	checkNode bool
 }
+
+const podUnschedulable = "Pod Unschedulable"
 
 func (e *startupFailure) Error() string { return e.err.Error() }
 func (e *startupFailure) Unwrap() error { return e.err }
@@ -73,18 +76,18 @@ func (r *run) waitReady(ctx context.Context) error {
 			return false, err
 		}
 		if p.DeletionTimestamp != nil || p.Status.Phase == v1.PodFailed || p.Status.Phase == v1.PodSucceeded {
-			err, storage := r.podFailure(p)
-			return false, &startupFailure{err: err, storage: storage}
+			state, storage := pendingReason(p)
+			return false, &startupFailure{err: podFailure(p, state), storage: storage, checkNode: state == podUnschedulable}
 		}
 		if readyAgent(p) {
-			r.podID = p.UID
+			r.podID, r.nodeName = p.UID, p.Spec.NodeName
 			return true, nil
 		}
 		state, storage = pendingReason(p)
 		return false, nil
 	})
 	if errors.Is(err, context.DeadlineExceeded) {
-		return &startupFailure{err: fmt.Errorf("Sandbox startup timed out: %s: %w", state, err), storage: storage}
+		return &startupFailure{err: fmt.Errorf("Sandbox startup timed out: %s: %w", state, err), storage: storage, checkNode: state == podUnschedulable}
 	}
 	return err
 }
@@ -106,7 +109,7 @@ func pendingReason(p *v1.Pod) (string, bool) {
 	}
 	for _, c := range p.Status.Conditions {
 		if c.Type == v1.PodScheduled && c.Reason == v1.PodReasonUnschedulable {
-			return "Pod Unschedulable", schedulingStorageFailure(c.Message)
+			return podUnschedulable, schedulingStorageFailure(c.Message)
 		}
 	}
 	const notReady = "container not ready"
@@ -185,17 +188,16 @@ func (r *run) waitPodExit(ctx context.Context) error {
 		case v1.PodSucceeded:
 			return true, nil
 		case v1.PodFailed:
-			err, _ := r.podFailure(p)
-			return false, err
+			state, _ := pendingReason(p)
+			return false, podFailure(p, state)
 		}
 		return false, nil
 	})
 }
 
-func (r *run) podFailure(p *v1.Pod) (error, bool) {
-	state, storage := pendingReason(p)
+func podFailure(p *v1.Pod, state string) error {
 	if podOOM(p) {
-		return &execution.OOMError{Peak: -1, Limit: -1}, storage
+		return &execution.OOMError{Peak: -1, Limit: -1}
 	}
-	return &execution.HostFailure{Message: "Sandbox Pod stopped: " + state}, storage
+	return &execution.HostFailure{Message: "Sandbox Pod stopped: " + state}
 }

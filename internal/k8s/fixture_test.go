@@ -134,6 +134,7 @@ func readyPod(namespace, name string, uid types.UID) *v1.Pod {
 	return &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, UID: types.UID("pod-" + name),
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: sandboxAPI, Kind: "Sandbox", Name: name, UID: uid, Controller: &controller}}},
+		Spec: v1.PodSpec{NodeName: "ready-node"},
 		Status: v1.PodStatus{Phase: v1.PodRunning,
 			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
 			ContainerStatuses: []v1.ContainerStatus{{Name: agentContainer, Ready: true,
