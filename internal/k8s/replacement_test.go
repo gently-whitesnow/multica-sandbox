@@ -68,6 +68,13 @@ func TestCollectionProtectsReferencedOrphanUntilPodGone(t *testing.T) {
 	deleted := observeGC(t, f, nil)
 	cfg := Retention{TTL: 72 * time.Hour, Max: 12}
 	checkOK(t, f.Reconcile(t.Context()))
+	if p := f.pvc(t.Context(), late.name); !provisional(p) || p.Annotations[activeKey] != "" {
+		t.Fatalf("referenced PVC must remain provisional with no reservation: %v", p.Annotations)
+	}
+	stale := run{backend: f.Backend, session: late, name: "previous-leader"}
+	if err := stale.recordReady(t.Context(), true); err == nil {
+		t.Fatal("a previous attempt promoted an abandoned candidate")
+	}
 	checkOK(t, f.Collect(t.Context(), cfg))
 	if len(*deleted) != 0 {
 		t.Fatalf("collector deleted referenced PVCs: %v", *deleted)
@@ -120,6 +127,50 @@ func TestReconcileRetriesLatePromotionConflict(t *testing.T) {
 	if p := f.pvc(t.Context(), candidate.name); p.Annotations[activeKey] != "" || provisional(p) {
 		t.Fatalf("candidate still reserved after reconciliation: %v", p.Annotations)
 	}
+	resumeOriginal(t, f, candidate)
+}
+
+func TestReconcileRetriesLatePromotionOfReferencedCandidate(t *testing.T) {
+	f := newFixture(t)
+	s, err := f.acquire(t.Context(), "previous", issueWorkdir)
+	old := must(t, s, err)
+	checkOK(t, f.release(t.Context(), old, "previous", "candidate"))
+	s, err = f.createSession(t.Context(), "candidate", old.key, issueWorkdir, 2, true)
+	candidate := must(t, s, err)
+	pods := f.core.Pods(f.config.Namespace)
+	pod := podWithWorkdir(f, "terminating", candidate.name)
+	stamp := metav1.NewTime(f.now())
+	pod.DeletionTimestamp = &stamp
+	_, err = pods.Create(t.Context(), pod, metav1.CreateOptions{})
+	checkOK(t, err)
+
+	deleted := observeGC(t, f, nil)
+	conflicted := false
+	f.coreFake.PrependReactor("update", "persistentvolumeclaims", func(a clienttest.Action) (bool, runtime.Object, error) {
+		p := a.(clienttest.UpdateAction).GetObject().(*v1.PersistentVolumeClaim)
+		if p.Name != candidate.name || conflicted {
+			return false, nil, nil
+		}
+		obj, err := f.objects.Get(a.GetResource(), a.GetNamespace(), candidate.name)
+		current := must(t, obj, err).(*v1.PersistentVolumeClaim)
+		if p.ResourceVersion != current.ResourceVersion || !provisional(p) || p.Annotations[activeKey] != "" {
+			t.Fatalf("unexpected update of the referenced candidate: %v", p)
+		}
+		delete(current.Annotations, provisionalKey)
+		conflicted = true
+		return true, nil, conflictAfterClaimUpdate(t, f, current)
+	})
+
+	checkOK(t, f.Reconcile(t.Context()))
+	if !conflicted || len(*deleted) != 0 {
+		t.Fatalf("wanted an update conflict without any PVC deletion, got conflict=%t, deletes=%v", conflicted, *deleted)
+	}
+	assertSuperseded(t, f, old)
+	if p := f.pvc(t.Context(), candidate.name); p.Annotations[activeKey] != "" || provisional(p) {
+		t.Fatalf("confirmed PVC still reserved after reconciliation: %v", p.Annotations)
+	}
+	// The Pod's disappearance permits reuse of the now unreserved claim.
+	checkOK(t, pods.Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
 	resumeOriginal(t, f, candidate)
 }
 

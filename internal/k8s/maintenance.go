@@ -43,8 +43,8 @@ func (b *Backend) reconcileOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Resolve candidate deletions before clearing the predecessor's reservation.
-	// A late promotion conflicts with deletion and forces a fresh snapshot.
+	// Resolve candidates before clearing their predecessors' reservations.
+	// A late promotion conflicts with cleanup and forces a fresh snapshot.
 	if err := b.reconcileProvisional(ctx, claims.Items); err != nil {
 		return err
 	}
@@ -79,8 +79,15 @@ func (b *Backend) reconcileProvisional(ctx context.Context, claims []v1.Persiste
 				return err
 			}
 		}
-		if _, referenced := live[p.Name]; !referenced {
+		_, referenced := live[p.Name]
+		if !referenced {
 			if err := b.deleteClaim(ctx, p); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		} else if p.Annotations[activeKey] != "" {
+			// Keep the PVC while referenced. Clearing its reservation also
+			// prevents the previous attempt from promoting it after a retry.
+			if err := b.clearActive(ctx, p); err != nil && !apierrors.IsNotFound(err) {
 				return err
 			}
 		}
