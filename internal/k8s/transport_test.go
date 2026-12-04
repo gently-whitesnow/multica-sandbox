@@ -16,10 +16,32 @@ import (
 	"github.com/gorilla/websocket"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/remotecommand"
-	core "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 	"k8s.io/streaming/pkg/httpstream"
 )
+
+func TestKubernetesClientConfigs(t *testing.T) {
+	config := &rest.Config{Timeout: time.Second, RateLimiter: flowcontrol.NewFakeNeverRateLimiter()}
+	for _, tc := range []struct {
+		name    string
+		client  *rest.Config
+		timeout time.Duration
+	}{
+		{"core and dynamic", apiClientConfig(config, apiRequestTimeout), 30 * time.Second},
+		{"lease", apiClientConfig(config, leaseRequestTimeout), 15 * time.Second},
+	} {
+		if tc.client.Timeout != tc.timeout || tc.client.QPS != 20 || tc.client.Burst != 40 || tc.client.RateLimiter != nil {
+			t.Errorf("%s HTTP timeout=%s, QPS=%g, burst=%d, inherited limiter=%t",
+				tc.name, tc.client.Timeout, tc.client.QPS, tc.client.Burst, tc.client.RateLimiter != nil)
+		}
+	}
+	stream := streamClientConfig(config)
+	if stream.Timeout != 0 || config.Timeout != time.Second || config.RateLimiter == nil {
+		t.Fatalf("exec timeout=%s, input timeout=%s, input limiter present=%t",
+			stream.Timeout, config.Timeout, config.RateLimiter != nil)
+	}
+}
 
 func TestPodExecWebSocketWireFormat(t *testing.T) {
 	var posted atomic.Int32
@@ -54,9 +76,9 @@ func TestPodExecWebSocketWireFormat(t *testing.T) {
 
 func testRemote(t *testing.T, url string) execFunc {
 	t.Helper()
-	config := &rest.Config{Host: url}
-	client, err := core.NewForConfig(config)
-	return remoteExec(config, must(t, client, err), "agent-sandboxes")
+	config := &rest.Config{Host: url, Timeout: time.Nanosecond}
+	backend, err := New(t.Context(), Config{Namespace: "agent-sandboxes"}, config)
+	return must(t, backend, err).exec
 }
 
 func verifyExecRequest(t *testing.T, r *http.Request) {

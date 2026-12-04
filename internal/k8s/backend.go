@@ -37,6 +37,8 @@ type execFunc func(ctx context.Context, pod string, command []string, stdin io.R
 var templates = schema.GroupVersionResource{Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxtemplates"}
 var sandboxes = schema.GroupVersionResource{Group: "agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxes"}
 
+const apiRequestTimeout = 30 * time.Second
+
 const sandboxAPI = "agents.x-k8s.io/v1beta1"
 const prefix = "multica-sandbox.whitesnow.tech/"
 const ownerLabel = prefix + "owner"
@@ -58,16 +60,32 @@ func RESTConfig(kubeconfig string) (*rest.Config, error) {
 }
 
 func New(ctx context.Context, cfg Config, config *rest.Config) (*Backend, error) {
-	client, err := core.NewForConfig(config)
+	apiConfig := apiClientConfig(config, apiRequestTimeout)
+	client, err := core.NewForConfig(apiConfig)
 	if err != nil {
 		return nil, err
 	}
-	crds, err := dynamic.NewForConfig(config)
+	crds, err := dynamic.NewForConfig(apiConfig)
 	if err != nil {
 		return nil, err
 	}
-	return &Backend{config: cfg, core: client, crds: crds, exec: remoteExec(config, client, cfg.Namespace),
+	return &Backend{config: cfg, core: client, crds: crds, exec: remoteExec(streamClientConfig(config), client, cfg.Namespace),
 		leader: ctx, now: time.Now, poll: time.Second}, nil
+}
+
+func apiClientConfig(config *rest.Config, timeout time.Duration) *rest.Config {
+	client := rest.CopyConfig(config)
+	client.Timeout = timeout
+	client.QPS, client.Burst = 20, 40
+	// Let each API client build its own limiter from QPS and Burst.
+	client.RateLimiter = nil
+	return client
+}
+
+func streamClientConfig(config *rest.Config) *rest.Config {
+	stream := rest.CopyConfig(config)
+	stream.Timeout = 0
+	return stream
 }
 
 func (b *Backend) sandboxAPI() dynamic.ResourceInterface {

@@ -5,21 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 type startupFailure struct {
-	err       error
-	storage   bool
-	checkNode bool
+	err           error
+	storage       bool
+	unschedulable bool
 }
 
 const podUnschedulable = "Pod Unschedulable"
@@ -72,12 +69,12 @@ func (r *run) waitReady(ctx context.Context) error {
 			return false, nil
 		}
 		if err != nil {
-			storage = false
+			state, storage = "could not read Sandbox Pod", false
 			return false, err
 		}
 		if p.DeletionTimestamp != nil || p.Status.Phase == v1.PodFailed || p.Status.Phase == v1.PodSucceeded {
 			state, storage := pendingReason(p)
-			return false, &startupFailure{err: podFailure(p, state), storage: storage, checkNode: state == podUnschedulable}
+			return false, &startupFailure{err: podFailure(p, state), storage: storage, unschedulable: state == podUnschedulable}
 		}
 		if readyAgent(p) {
 			r.podID, r.nodeName = p.UID, p.Spec.NodeName
@@ -87,7 +84,7 @@ func (r *run) waitReady(ctx context.Context) error {
 		return false, nil
 	})
 	if errors.Is(err, context.DeadlineExceeded) {
-		return &startupFailure{err: fmt.Errorf("Sandbox startup timed out: %s: %w", state, err), storage: storage, checkNode: state == podUnschedulable}
+		return &startupFailure{err: fmt.Errorf("Sandbox startup timed out: %s: %w", state, err), storage: storage, unschedulable: state == podUnschedulable}
 	}
 	return err
 }
@@ -109,7 +106,7 @@ func pendingReason(p *v1.Pod) (string, bool) {
 	}
 	for _, c := range p.Status.Conditions {
 		if c.Type == v1.PodScheduled && c.Reason == v1.PodReasonUnschedulable {
-			return podUnschedulable, schedulingStorageFailure(c.Message)
+			return podUnschedulable, false
 		}
 	}
 	const notReady = "container not ready"
@@ -130,52 +127,6 @@ func pendingReason(p *v1.Pod) (string, bool) {
 		}
 	}
 	return state, false
-}
-
-func schedulingStorageFailure(message string) bool {
-	msg, ok := strings.CutPrefix(strings.ToLower(message), "0/")
-	if !ok {
-		return false
-	}
-	nodes, reasons, ok := strings.Cut(msg, " nodes are available: ")
-	remaining, err := strconv.Atoi(nodes)
-	if !ok || err != nil || remaining < 1 {
-		return false
-	}
-	total, tainted := remaining, 0
-	// Preemption diagnostics describe a separate scheduling phase.
-	reasons, _, _ = strings.Cut(reasons, ". preemption:")
-	for entry := range strings.SplitSeq(strings.TrimSuffix(reasons, "."), ",") {
-		count, reason, _ := strings.Cut(strings.TrimSpace(entry), " ")
-		rejected, err := strconv.Atoi(count)
-		if err != nil || rejected < 1 || rejected > remaining {
-			return false
-		}
-		switch reason {
-		case "node(s) didn't match persistentvolume's node affinity", "node(s) had volume node affinity conflict":
-		default:
-			if rejected != 1 || tainted != 0 || !storageSchedulingTaint(reason) {
-				return false
-			}
-			tainted++
-		}
-		remaining -= rejected
-	}
-	return remaining == 0 && tainted < total
-}
-
-func storageSchedulingTaint(reason string) bool {
-	if reason == "node(s) had untolerated taint(s)" {
-		return true
-	}
-	taint, ok := strings.CutPrefix(reason, "node(s) had untolerated taint {")
-	if !ok {
-		return false
-	}
-	taint, ok = strings.CutSuffix(taint, "}")
-	key, value, hasValue := strings.Cut(taint, ":")
-	return ok && hasValue && (key == "node.kubernetes.io/unreachable" || key == "node.kubernetes.io/not-ready") &&
-		len(validation.IsValidLabelValue(strings.TrimSpace(value))) == 0
 }
 
 func (r *run) waitPodExit(ctx context.Context) error {
