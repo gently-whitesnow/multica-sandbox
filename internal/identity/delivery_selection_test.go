@@ -73,3 +73,58 @@ func TestMCPDeliveryRequestsOnlySelectedScope(t *testing.T) {
 		t.Fatal("JWT audience was bypassed or the exchange retried without scope")
 	}
 }
+
+func TestMCPRecipientPolicyRejectsOtherTuplesBeforeIssuance(t *testing.T) {
+	fixture := newTokenFixture(t)
+	config := fixture.config(t)
+	config.AgentEnv = true
+	target := "https://tools.example.test/mcp"
+	config.MCPRecipients = []MCPRecipient{{WorkspaceID: workspaceA, AgentID: agentA, URL: target}}
+	service, err := New(config, identityTestServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	env := agentEnv{EnvClientID: "client-a", EnvClientSecret: "fixture-secret"}
+	ref := ref(config)
+	for _, request := range []struct {
+		ref Ref
+		url string
+	}{
+		{Ref{identityTestServer, workspaceB, agentA}, target},
+		{Ref{identityTestServer, workspaceA, agentB}, target},
+		{Ref{"https://other.example.test", workspaceA, agentA}, target},
+		{ref, "https://other.example.test/mcp"},
+		{ref, "https://tools.example.test:443/mcp"},
+		{ref, target + "/"},
+		{ref, target + "?"},
+		{ref, target + "?tenant=other"},
+		{ref, target + "#other"},
+	} {
+		if _, err := service.AcquireForMCP(ctx, request.ref, env, request.url, "tool-a"); err != ErrDenied || fixture.gotSecret != "" {
+			t.Fatal("a mismatched recipient reached the issuer")
+		}
+	}
+	for range 2 {
+		fixture.gotSecret = ""
+		if _, err := service.AcquireForMCP(ctx, ref, env, target, "tool-a"); err != nil || fixture.gotSecret != "fixture-secret" || fixture.gotScope != "tool-a" {
+			t.Fatal("approved recipient could not issue or renew its scoped token", err)
+		}
+	}
+
+	config.MCPRecipients = []MCPRecipient{}
+	service, err = New(config, identityTestServer)
+	if err != nil || service.AllowsMCP(ref, target) {
+		t.Fatal("empty policy did not deny managed MCP", err)
+	}
+	for _, invalid := range []MCPRecipient{
+		{WorkspaceID: workspaceA, AgentID: "any", URL: target},
+		{WorkspaceID: workspaceA, AgentID: agentA, URL: target + "?tenant=other"},
+		{WorkspaceID: workspaceA, AgentID: agentA, URL: "file:///tmp/tools"},
+	} {
+		config.MCPRecipients = []MCPRecipient{invalid}
+		if _, err = New(config, identityTestServer); err != ErrDenied {
+			t.Fatal("accepted invalid recipient policy", err)
+		}
+	}
+}
