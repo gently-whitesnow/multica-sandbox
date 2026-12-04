@@ -18,6 +18,12 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 )
 
+func TestDefaultLeaseTimings(t *testing.T) {
+	if leaseDuration != 60*time.Second || leaseRenewDeadline != 40*time.Second || leaseRetryPeriod != 5*time.Second {
+		t.Fatalf("lease duration=%s, renewal deadline=%s, retry period=%s", leaseDuration, leaseRenewDeadline, leaseRetryPeriod)
+	}
+}
+
 func TestLeaseGatesWorkAndLossCancelsIt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, lock := leaseClient()
@@ -66,11 +72,11 @@ func TestUnconfirmedLeaseRenewalCancelsWork(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		err := lead(t.Context(), lock, 15*time.Second, 10*time.Second, time.Second, func(ctx context.Context) error {
+		err := lead(t.Context(), lock, leaseDuration, leaseRenewDeadline, leaseRetryPeriod, func(ctx context.Context) error {
 			started := time.Now()
 			offline.Store(true)
 			<-ctx.Done()
-			if elapsed := time.Since(started); elapsed < 10*time.Second || elapsed > 11*time.Second {
+			if elapsed := time.Since(started); elapsed < 40*time.Second || elapsed > 45*time.Second {
 				t.Errorf("lost leadership after %s", elapsed)
 			}
 			return ctx.Err()

@@ -13,20 +13,27 @@ import (
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 )
 
+const (
+	leaseDuration       = 60 * time.Second
+	leaseRenewDeadline  = 40 * time.Second
+	leaseRetryPeriod    = 5 * time.Second
+	leaseRequestTimeout = 15 * time.Second
+)
+
 var errLeadershipLost = errors.New("Kubernetes Lease leadership lost")
 
 // WithLeader runs work once, after the Lease is held. The work context is canceled
 // before OnStoppedLeading fires. Let the Lease expire on shutdown so a successor
 // cannot reconcile while the previous leader is still revoking grants.
 func WithLeader(ctx context.Context, config *rest.Config, namespace, name, holder string, work func(context.Context) error) error {
-	client, err := coordination.NewForConfig(config)
+	client, err := coordination.NewForConfig(apiClientConfig(config, leaseRequestTimeout))
 	if err != nil {
 		return err
 	}
 	return lead(ctx, &resourcelock.LeaseLock{
 		LeaseMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
 		Client:    client, LockConfig: resourcelock.ResourceLockConfig{Identity: holder},
-	}, 15*time.Second, 10*time.Second, 3*time.Second, work)
+	}, leaseDuration, leaseRenewDeadline, leaseRetryPeriod, work)
 }
 
 func lead(ctx context.Context, lease resourcelock.Interface, duration, renew, retry time.Duration, work func(context.Context) error) error {
