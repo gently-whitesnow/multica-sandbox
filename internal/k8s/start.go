@@ -52,8 +52,7 @@ func (b *Backend) Start(ctx context.Context, attempt string, w execution.Workdir
 		return nil, err
 	}
 	var failure *startupFailure
-	if ctx.Err() == nil && r.session.reused && r.session.bound && errors.As(err, &failure) && failure.storage &&
-		(!failure.checkNode || b.nodeUnavailable(ctx, r.session.nodeName)) {
+	if ctx.Err() == nil && r.session.reused && r.session.bound && errors.As(err, &failure) && (failure.storage || (failure.unschedulable && b.nodeUnavailable(ctx, r.session.nodeName))) {
 		return r.replace(ctx, attempt, w, template, shutdown)
 	}
 	return nil, rejectedStart(err, r.Remove(b.leader))
