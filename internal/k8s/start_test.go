@@ -1,0 +1,167 @@
+package k8s
+
+import (
+	"errors"
+	"reflect"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
+	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	clienttest "k8s.io/client-go/testing"
+)
+
+var issueWorkdir = execution.Workdir{Workspace: "workspace", Agent: "agent-id", Issue: "issue-id"}
+
+func TestStartCopiesApprovedTemplate(t *testing.T) {
+	f := newFixture(t)
+	f.config.StorageClass = "local"
+	started, err := f.Start(t.Context(), "attempt", issueWorkdir)
+	r := must(t, started, err).(*run)
+	obj, err := f.sandboxAPI().Get(t.Context(), r.name, metav1.GetOptions{})
+	s := must(t, obj, err)
+	spec, _, _ := unstructured.NestedMap(s.Object, "spec")
+	wantTime := f.now().Add(f.config.AttemptTimeout + 30*time.Second).Format(time.RFC3339)
+	for key, want := range map[string]any{"service": false, "failedPodPolicy": "Retain", "shutdownTime": wantTime, "shutdownPolicy": "Delete"} {
+		if spec[key] != want {
+			t.Errorf("spec.%s = %v, want %v", key, spec[key], want)
+		}
+	}
+	if len(spec) != 5 {
+		t.Fatalf("unexpected Sandbox spec fields: %v", spec)
+	}
+	verifyPodCopy(t, spec["podTemplate"], r.session.name)
+	verifySandboxLabels(t, s.GetLabels(), r)
+	p := f.pvc(t.Context(), r.session.name)
+	if len(p.OwnerReferences) != 0 || p.Spec.StorageClassName == nil || *p.Spec.StorageClassName != "local" ||
+		p.Spec.Resources.Requests.Storage().String() != "2Gi" {
+		t.Fatalf("unexpected PVC: %v", p)
+	}
+}
+
+func verifyPodCopy(t *testing.T, got any, claim string) {
+	t.Helper()
+	want, _, _ := unstructured.NestedMap(testTemplate().Object, "spec", "podTemplate")
+	spec := want["spec"].(map[string]any)
+	if claim != "" {
+		spec["volumes"].([]any)[1] = map[string]any{"name": "workdir", "persistentVolumeClaim": map[string]any{"claimName": claim}}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("podTemplate = %#v, want %#v", got, want)
+	}
+}
+
+func verifySandboxLabels(t *testing.T, labels map[string]string, r *run) {
+	t.Helper()
+	want := map[string]string{ownerLabel: "controller", attemptLabel: r.name, sessionLabel: r.session.key, generationLabel: "1",
+		prefix + "template": "multica-agent", prefix + "template-uid": "template-id", prefix + "template-version": "1"}
+	if !reflect.DeepEqual(labels, want) {
+		t.Fatalf("Sandbox labels = %v, want %v", labels, want)
+	}
+}
+
+func TestEpisodicAttemptKeepsEmptyDir(t *testing.T) {
+	f := newFixture(t)
+	started, err := f.Start(t.Context(), "attempt", execution.Workdir{})
+	r := must(t, started, err).(*run)
+	if id, reused := r.Workdir(); id != "" || reused {
+		t.Fatalf("episodic workdir = %q, %v", id, reused)
+	}
+	s, err := f.sandboxAPI().Get(t.Context(), r.name, metav1.GetOptions{})
+	pod, _, _ := unstructured.NestedMap(must(t, s, err).Object, "spec", "podTemplate")
+	verifyPodCopy(t, pod, "")
+	pvcs, err := f.pvcs().List(t.Context(), metav1.ListOptions{})
+	if len(must(t, pvcs, err).Items) != 0 {
+		t.Fatal("episodic attempt created a PVC")
+	}
+}
+
+func TestValidateRejectsIncompatibleTemplate(t *testing.T) {
+	for _, field := range []string{"containers", "volumes", "volumeClaimTemplates"} {
+		t.Run(field, func(t *testing.T) {
+			f := newFixture(t)
+			obj := testTemplate()
+			if field == "volumeClaimTemplates" {
+				checkOK(t, unstructured.SetNestedSlice(obj.Object, []any{map[string]any{}}, "spec", field))
+			} else {
+				unstructured.RemoveNestedField(obj.Object, "spec", "podTemplate", "spec", field)
+			}
+			_, err := f.dynamic.Resource(templates).Namespace(f.config.Namespace).Update(t.Context(), obj, metav1.UpdateOptions{})
+			checkOK(t, err)
+			if err := f.Validate(t.Context()); err == nil {
+				t.Fatal("accepted incompatible template")
+			}
+		})
+	}
+}
+
+func TestBoundDiskStartupTimeoutReplacesGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		old := seedSession(t, f, issueWorkdir, "seed", true)
+		f.beforePod = func(p *v1.Pod) {
+			if p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName == old.name {
+				p.Status = v1.PodStatus{Phase: v1.PodPending, Conditions: []v1.PodCondition{
+					{Type: v1.PodScheduled, Status: v1.ConditionFalse, Reason: v1.PodReasonUnschedulable,
+						Message: "node(s) had volume node affinity conflict"},
+				}}
+			}
+		}
+		started, err := f.Start(t.Context(), "attempt", issueWorkdir)
+		r := must(t, started, err).(*run)
+		id, reused := r.Workdir()
+		if id == "" || id == old.workdir || reused || r.session.generation != "2" || r.session.name == old.name {
+			t.Fatalf("replacement workdir = %q, reused=%t, session=%+v", id, reused, r.session)
+		}
+		assertSuperseded(t, f, old)
+		checkOK(t, r.Remove(t.Context()))
+	})
+}
+
+func assertSuperseded(t *testing.T, f *fixture, old session) {
+	t.Helper()
+	p := f.pvc(t.Context(), old.name)
+	if p.Annotations[supersededKey] == "" || p.Annotations[activeKey] != "" {
+		t.Fatalf("old generation not retired: %v", p.Annotations)
+	}
+}
+
+func TestImagePullDeadlinePreservesBoundDisk(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		s := seedSession(t, f, issueWorkdir, "seed", true)
+		f.beforePod = func(p *v1.Pod) {
+			p.Status = v1.PodStatus{Phase: v1.PodPending, ContainerStatuses: []v1.ContainerStatus{{
+				Name: agentContainer, State: v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "ImagePullBackOff"}},
+			}}}
+		}
+		_, err := f.Start(t.Context(), "attempt", issueWorkdir)
+		var deadline *startupDeadline
+		if !errors.As(err, &deadline) || deadline.storage || deadline.state != "container image pull failed" {
+			t.Fatalf("startup result = %v", err)
+		}
+		if p := f.pvc(t.Context(), s.name); p.Annotations[activeKey] != "" || p.Annotations[supersededKey] != "" {
+			t.Fatal("image failure changed generation ownership")
+		}
+	})
+}
+
+func TestSandboxRemovalUsesUIDAndToleratesRace(t *testing.T) {
+	f := newFixture(t)
+	started, err := f.Start(t.Context(), "attempt", execution.Workdir{})
+	r := must(t, started, err).(*run)
+	f.dynamic.PrependReactor("delete", "sandboxes", func(a clienttest.Action) (bool, runtime.Object, error) {
+		del := a.(clienttest.DeleteAction)
+		opts := del.GetDeleteOptions().Preconditions
+		if del.GetName() != r.name || opts == nil || opts.UID == nil || *opts.UID != r.uid {
+			t.Fatalf("unexpected Sandbox delete: %v", del)
+		}
+		return true, nil, apierrors.NewConflict(sandboxes.GroupResource(), r.name, errors.New("replacement UID"))
+	})
+	checkOK(t, r.Remove(t.Context()))
+}

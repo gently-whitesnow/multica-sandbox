@@ -1,34 +1,29 @@
 package docker
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"os"
 	"os/exec"
-	"path"
 	"regexp"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
 	"github.com/gently-whitesnow/multica-sandbox/internal/pool"
+	"github.com/gently-whitesnow/multica-sandbox/internal/projection"
 	"github.com/gently-whitesnow/multica-sandbox/internal/repo"
 )
 
 var networkPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 var envPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 var hostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
-var projectionPaths = map[string]bool{"/workspace/opencode.json": true, "/workspace/AGENTS.md": true, repo.CAPath: true, repo.GitConfigPath: true,
-	repo.WorkDir + "/.multica/project/resources.json": true}
 
 type Projected struct {
 	Backend
@@ -390,7 +385,7 @@ func (r *projectedRun) Workdir() (string, bool) {
 }
 
 func (r *projectedRun) Write(ctx context.Context, path string, data []byte) error {
-	if !projectionPaths[path] || len(data) > 65536 {
+	if !projection.FileAllowed(path) || len(data) > 65536 {
 		return fmt.Errorf("invalid projection")
 	}
 	cmd := exec.CommandContext(ctx, "docker", "exec", "-i", "--user", AttemptUser, r.name, "/bin/sh", "-c", `set -eu; umask 077; mkdir -p "${1%/*}"; cat > "$1.next"; chmod 600 "$1.next"; mv -f "$1.next" "$1"`, "projection", path)
@@ -401,13 +396,10 @@ func (r *projectedRun) Write(ctx context.Context, path string, data []byte) erro
 	return nil
 }
 
-// treeRoots are the directories WriteTree may fill; the attempt user creates them.
-var treeRoots = map[string]bool{"/workspace/config/opencode/skills": true}
-
 // WriteTree streams a controller-built tar of regular files to the attempt. Paths are
 // clean and relative, so extraction stays under root; the agent has not run yet.
 func (r *projectedRun) WriteTree(ctx context.Context, root string, files map[string][]byte) error {
-	if !treeRoots[root] {
+	if !projection.TreeAllowed(root) {
 		return fmt.Errorf("invalid projection tree")
 	}
 	var archive bytes.Buffer
@@ -423,33 +415,7 @@ func (r *projectedRun) WriteTree(ctx context.Context, root string, files map[str
 }
 
 func writeTar(w io.Writer, files map[string][]byte, limit int) error {
-	names := slices.Sorted(maps.Keys(files))
-	tw, dirs, total, now := tar.NewWriter(w), map[string]bool{}, 0, time.Now()
-	for _, name := range names {
-		if name == "" || name == "." || path.Clean(name) != name || path.IsAbs(name) || name == ".." || strings.HasPrefix(name, "../") || strings.ContainsAny(name, "\\\x00") {
-			return fmt.Errorf("invalid projection tree path")
-		}
-		if total += len(files[name]); total > limit {
-			return fmt.Errorf("projection tree exceeds limit")
-		}
-		var parents []string
-		for dir := path.Dir(name); dir != "." && !dirs[dir]; dir = path.Dir(dir) {
-			parents = append(parents, dir)
-		}
-		for i := len(parents) - 1; i >= 0; i-- {
-			dirs[parents[i]] = true
-			if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: parents[i] + "/", Mode: 0755, ModTime: now}); err != nil {
-				return err
-			}
-		}
-		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0644, Size: int64(len(files[name])), ModTime: now}); err != nil {
-			return err
-		}
-		if _, err := tw.Write(files[name]); err != nil {
-			return err
-		}
-	}
-	return tw.Close()
+	return projection.WriteTar(w, files, limit)
 }
 
 func (r *projectedRun) Execute(ctx context.Context, args []string) error {

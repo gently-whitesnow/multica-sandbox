@@ -20,7 +20,7 @@ from verified behavior.
   provider-neutral JWT identity (0027), auto host resources (0028), dynamic HTTP MCP (0029),
   native env and explicit IAM (0030), controller self-deploy (0031),
   OpenCode background shells and watchdogs (0032), release versions (0033),
-  session disk reclamation (0034), reference mirrors (0035).
+  session disk reclamation (0034), reference mirrors (0035), Kubernetes execution (0036).
 - `examples/end-to-end/`: opt-in real Multica/OpenCode/inference lab.
 - `examples/identity-mcp/`: disposable identity and MCP contract fixture.
 - `examples/agent-image/`: example user-owned OpenCode Debian image (`deploy/multica-cli.Dockerfile` provides `multica`).
@@ -38,7 +38,7 @@ from verified behavior.
 - `cmd/sandbox-controller`, `internal/service/`: persistent controller service.
 - `Dockerfile`, `compose.yaml`, `deploy/`: controller packaging and configuration.
 - `cmd/sandbox-probe`, `internal/`: test executor, controller and HTTP integration.
-- `internal/docker/`, `internal/execution/`: offline backend and execution contract.
+- `internal/docker/`, `internal/k8s/`, `internal/execution/`: execution backends and their shared contract.
 - `integration/`, `scripts/test-upstream.sh`: disposable upstream contract tests.
 - [GitHub Project](https://github.com/users/gently-whitesnow/projects/2): delivery; issues hold acceptance/handoff state, ADRs hold durable decisions.
 - `.harness.json`: pinned repository quality contract.

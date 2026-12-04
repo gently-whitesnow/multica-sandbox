@@ -30,6 +30,8 @@ jobs:
       matrix:
         include:
           - image: multica-sandbox
+          - image: multica-sandbox-k8s
+            target: k8s
           - image: multica-sandbox-helper
             target: helper
           - image: multica-sandbox-multica-cli

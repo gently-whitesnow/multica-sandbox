@@ -14,8 +14,11 @@ import (
 	"github.com/gently-whitesnow/multica-sandbox/internal/repo"
 )
 
-// Run starts the controller with the default Docker backend.
+// Run starts the controller with the configured backend, defaulting to Docker.
 func Run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Writer) error {
+	if c.Kubernetes != nil {
+		return runK8s(ctx, c, stateDir, tokenPath, out)
+	}
 	command := c.Command
 	if c.OpenCode != nil {
 		command = []string{"/bin/sh"}

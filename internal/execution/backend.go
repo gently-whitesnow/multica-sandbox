@@ -56,8 +56,8 @@ type ProjectedRun interface {
 	// WriteTree lays down files (relative path to content) under an approved empty root.
 	WriteTree(context.Context, string, map[string][]byte) error
 	Execute(context.Context, []string) error
-	// Stream runs the agent with stdin and stdout connected to the adapter; env passes
-	// through the exec client environment, never through argv. Stdin is closed once the
+	// Stream runs the agent with stdin and stdout connected to the adapter. The backend
+	// passes env values separately from command arguments. Stdin closes once the
 	// callback returns; the agent then has a short grace period to exit.
 	// On cancellation the transport stays open briefly so the callback can cancel
 	// the agent through its protocol before the exec client is stopped.
