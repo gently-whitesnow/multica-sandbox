@@ -105,7 +105,10 @@ proxy/network policy owns reachability independently of the selected auth mode.
 Set `mcp_recipients` in the controller-owned identity file to restrict managed
 MCPs. Each entry names a `workspace_id`, `agent_id`, and exact absolute `url`
 without query or fragment. The controller checks the tuple before acquiring,
-renewing, or forwarding a bearer. An empty list denies all managed MCPs.
+renewing, or forwarding a bearer. Optional `audience` selects the expected signed
+JWT audience for that exact recipient. When omitted, the controller uses
+`issuer.audience`. This setting does not request a different OAuth scope or
+change acceptance for other identity consumers. An empty list denies all managed MCPs.
 Omission preserves the existing selection behavior. Anonymous and static-header
 MCPs retain the same egress and do not use this policy.
 

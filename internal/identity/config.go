@@ -35,6 +35,7 @@ type MCPRecipient struct {
 	WorkspaceID string `json:"workspace_id"`
 	AgentID     string `json:"agent_id"`
 	URL         string `json:"url"`
+	Audience    string `json:"audience,omitempty"`
 }
 
 type IssuerConfig struct {

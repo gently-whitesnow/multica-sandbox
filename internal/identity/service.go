@@ -17,7 +17,7 @@ type Service struct {
 	resolver      Resolver
 	issuer        *issuer
 	allowHTTP     bool
-	mcpRecipients map[MCPRecipient]struct{}
+	mcpRecipients map[mcpRecipientKey]string
 	http          map[string]HTTPService
 	debug         Debug
 }

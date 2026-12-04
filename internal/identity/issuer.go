@@ -50,12 +50,16 @@ func newIssuer(c IssuerConfig, source TokenSourceConfig, allowHTTP bool) (*issue
 // issue separates credential exchange from the common signed-JWT acceptance guard.
 // It never substitutes an OAuth ID token for an access token or accepts opaque tokens.
 func (i *issuer) issue(ctx context.Context, c Credentials) (AccessToken, error) {
+	return i.issueForAudience(ctx, c, i.config.Audience)
+}
+
+func (i *issuer) issueForAudience(ctx context.Context, c Credentials, audience string) (AccessToken, error) {
 	issued, err := i.source.Token(ctx, c)
 	if err != nil {
 		i.debug.printf("identity token request failed client=%s", c.ClientID)
 		return AccessToken{}, ErrDenied
 	}
-	verifier := oidc.NewVerifier(i.config.URL, i.keys, &oidc.Config{ClientID: i.config.Audience, SkipClientIDCheck: i.config.Audience == "", SupportedSigningAlgs: []string{"RS256", "ES256"}})
+	verifier := oidc.NewVerifier(i.config.URL, i.keys, &oidc.Config{ClientID: audience, SkipClientIDCheck: audience == "", SupportedSigningAlgs: []string{"RS256", "ES256"}})
 	parsed, err := verifier.Verify(ctx, issued.bearer)
 	if err != nil {
 		i.debug.printf("identity token rejected client=%s: signature or standard claims", c.ClientID)

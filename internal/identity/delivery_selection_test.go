@@ -128,3 +128,48 @@ func TestMCPRecipientPolicyRejectsOtherTuplesBeforeIssuance(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPRecipientsRequireTheirOwnAudience(t *testing.T) {
+	fixture := newTokenFixture(t)
+	config := fixture.config(t)
+	config.AgentEnv = true
+	config.Issuer.Audience = "legacy"
+	legacy := "https://legacy.example.test/mcp"
+	second := "https://second.example.test/mcp"
+	config.MCPRecipients = []MCPRecipient{
+		{WorkspaceID: workspaceA, AgentID: agentA, URL: legacy},
+		{WorkspaceID: workspaceA, AgentID: agentA, URL: second, Audience: "second"},
+	}
+	service, err := New(config, identityTestServer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	identity := ref(config)
+	env := agentEnv{EnvClientID: "client-a", EnvClientSecret: "fixture-secret"}
+	for _, scope := range []string{"", "second-scope"} {
+		for _, picked := range []struct{ url, audience, other string }{
+			{legacy, "legacy", "second"},
+			{second, "second", "legacy"},
+		} {
+			fixture.claims["aud"] = picked.other
+			if _, err := service.AcquireForMCP(ctx, identity, env, picked.url, scope); err != ErrDenied {
+				t.Fatal("accepted a token for a different recipient", err)
+			}
+			fixture.claims["aud"] = picked.audience
+			if _, err := service.AcquireForMCP(ctx, identity, env, picked.url, scope); err != nil || fixture.gotScope != scope {
+				t.Fatal("rejected expected audience or changed OAuth scope", err)
+			}
+		}
+	}
+	fixture.claims["aud"] = "second"
+	if _, err := service.Acquire(ctx, identity, env); err != ErrDenied {
+		t.Fatal("non-MCP issuance did not retain global audience", err)
+	}
+	config.MCPRecipients = append(config.MCPRecipients, MCPRecipient{
+		WorkspaceID: workspaceA, AgentID: agentA, URL: second, Audience: "other",
+	})
+	if _, err := New(config, identityTestServer); err != ErrDenied {
+		t.Fatal("duplicate tuple with different audience was accepted", err)
+	}
+}
