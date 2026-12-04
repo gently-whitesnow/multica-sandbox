@@ -9,6 +9,7 @@ import (
 // claimAdmission defers claims while the backend is under pressure; paused records
 // transitions for logging and refused is the last refusal subject to a cooldown.
 type claimAdmission struct {
+	maxActive             int
 	admit                 func() (bool, string, string)
 	paused                bool
 	refused, pauseStarted time.Time
@@ -41,6 +42,9 @@ const admissionCooldown = 15 * time.Second
 
 // admitted asks the pool before each claim; tasks wait in the Multica queue meanwhile.
 func (f *fleet) admitted() bool {
+	if f.maxActive > 0 && len(f.active) >= f.maxActive {
+		return false
+	}
 	if f.admit == nil {
 		return true
 	}

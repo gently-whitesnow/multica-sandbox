@@ -9,7 +9,7 @@ coding agents in your infrastructure.
 
 **Status:** experimental controller with offline probes and opt-in OpenCode MCP
 identity rotation; a separate subscription-backed lab exists. Docker runc/Sysbox
-tested; Kubernetes planned. Independent runtime, no Multica fork.
+tested; Kubernetes OpenCode backend covered by offline tests. Independent runtime, no Multica fork.
 
 ## Design
 
@@ -63,7 +63,7 @@ docker compose logs -f controller
 ```
 
 One controller serves all accessible workspaces (discovery is always enabled).
-Concurrency is bounded only by each Multica agent's `max_concurrent_tasks`, enforced
+Docker claim concurrency is bounded by each Multica agent's `max_concurrent_tasks`, enforced
 by Multica at claim; the controller claims one task per workspace per round until
 Multica returns none, pool admission refuses or a deploy drains it, and rejects configs
 setting `concurrency` or `workspace_concurrency`. Each attempt uses one Docker network,
@@ -114,6 +114,14 @@ serves `/metrics` and `/readyz` ([ADR 0025](adrs/0025-quality-metrics-and-struct
 live-hang recovery exists; Docker unavailability, invalid config or repeated crashes
 can delay cleanup. See [ADR 0006](adrs/0006-offline-container-execution.md) and
 [ADR 0007](adrs/0007-containerized-controller-service.md).
+
+## Kubernetes controller
+
+Use the `multica-sandbox-k8s` controller image and configure `kubernetes.namespace`,
+`kubernetes.template`, `kubernetes.cluster_uid` and `opencode`. The template supplies
+the agent image and tools. Provide execution Pods with direct access to the configured
+relay URLs. [ADR 0036](adrs/0036-kubernetes-execution.md) lists the Kubernetes settings
+and describes the template, storage and failover contract.
 
 ## One-attempt probe
 

@@ -17,15 +17,16 @@ import (
 )
 
 type Config struct {
-	OpenCode  *OpenCodeConfig `json:"opencode,omitempty"`
-	Server    string          `json:"server"`
-	AllowHTTP bool            `json:"allow_http,omitempty"`
-	Daemon    string          `json:"daemon"`
-	Image     string          `json:"image"`
-	Tools     []Tool          `json:"tools,omitempty"`
-	Command   []string        `json:"command"`
-	Timeout   string          `json:"timeout"`
-	Debug     bool            `json:"debug,omitempty"`
+	Kubernetes *K8sConfig      `json:"kubernetes,omitempty"`
+	OpenCode   *OpenCodeConfig `json:"opencode,omitempty"`
+	Server     string          `json:"server"`
+	AllowHTTP  bool            `json:"allow_http,omitempty"`
+	Daemon     string          `json:"daemon"`
+	Image      string          `json:"image"`
+	Tools      []Tool          `json:"tools,omitempty"`
+	Command    []string        `json:"command"`
+	Timeout    string          `json:"timeout"`
+	Debug      bool            `json:"debug,omitempty"`
 	// MetricsListen, when set, serves metrics.Path on this host:port (ADR 0025).
 	MetricsListen string      `json:"metrics_listen,omitempty"`
 	Drain         <-chan bool `json:"-"`
@@ -84,7 +85,7 @@ func ReadConfig(path string) (Config, error) {
 		return c, fmt.Errorf("unexpected trailing configuration")
 	}
 	duration, err := time.ParseDuration(c.Timeout)
-	if err != nil || duration <= 0 || !uuid.MatchString(c.Daemon) || c.Image == "" || (len(c.Command) == 0 && c.OpenCode == nil) {
+	if err != nil || duration <= 0 || !uuid.MatchString(c.Daemon) || (c.Kubernetes == nil && (c.Image == "" || (len(c.Command) == 0 && c.OpenCode == nil))) {
 		return c, fmt.Errorf("daemon UUID, image, command and positive timeout required")
 	}
 	if _, _, err := net.SplitHostPort(c.MetricsListen); c.MetricsListen != "" && err != nil {
@@ -97,6 +98,13 @@ func ReadConfig(path string) (Config, error) {
 		if err := c.OpenCode.validateCompaction(); err != nil {
 			return c, err
 		}
+	}
+	if c.Kubernetes != nil {
+		k, err := c.normalizedK8s()
+		if err != nil {
+			return c, err
+		}
+		c.Kubernetes = &k
 	}
 	return c, nil
 }
