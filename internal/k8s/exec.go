@@ -35,7 +35,7 @@ func remoteExec(config *rest.Config, client core.CoreV1Interface, namespace stri
 		req := client.RESTClient().Get().Namespace(namespace).Resource("pods").Name(pod).SubResource("exec")
 		req.VersionedParams(&v1.PodExecOptions{Container: agentContainer, Command: command,
 			Stdin: stdin != nil, Stdout: stdout != nil, Stderr: stderr != nil, TTY: false}, scheme.ParameterCodec)
-		url := req.URL()
+		url := req.Timeout(0).URL()
 		ws, err := remotecommand.NewWebSocketExecutor(config, http.MethodGet, url.String())
 		if err != nil {
 			return err

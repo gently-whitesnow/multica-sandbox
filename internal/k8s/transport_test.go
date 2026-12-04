@@ -86,7 +86,7 @@ func verifyExecRequest(t *testing.T, r *http.Request) {
 	q := r.URL.Query()
 	want := []string{helper, "exec-env", "--workdir", "/workspace/work", "--", "opencode", "acp"}
 	if r.URL.Path != "/api/v1/namespaces/agent-sandboxes/pods/attempt/exec" || q.Get("container") != agentContainer ||
-		q.Get("tty") == "true" || !reflect.DeepEqual(q["command"], want) || strings.Contains(r.URL.String(), "private-fixture") {
+		q.Get("tty") == "true" || q.Has("timeout") || !reflect.DeepEqual(q["command"], want) || strings.Contains(r.URL.String(), "private-fixture") {
 		t.Errorf("unexpected exec request: %s", r.URL)
 	}
 }
@@ -128,6 +128,9 @@ func checkWebSocketStreams(t *testing.T, conn *websocket.Conn) {
 func TestPodExecFallsBackOnlyOnRejectedUpgrade(t *testing.T) {
 	var get, post atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("timeout") {
+			t.Errorf("%s exec upgrade URL includes a timeout: %s", r.Method, r.URL)
+		}
 		switch r.Method {
 		case http.MethodGet:
 			get.Add(1)

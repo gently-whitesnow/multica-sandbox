@@ -24,10 +24,10 @@ func (b *Backend) nodeUnavailable(ctx context.Context, name string) bool {
 	if err != nil {
 		return apierrors.IsNotFound(err)
 	}
-	return !slices.ContainsFunc(node.Status.Conditions, func(c v1.NodeCondition) bool {
-		return c.Type == v1.NodeReady && c.Status == v1.ConditionTrue
+	return slices.ContainsFunc(node.Status.Conditions, func(c v1.NodeCondition) bool {
+		return c.Type == v1.NodeReady && c.Status != v1.ConditionTrue
 	}) || slices.ContainsFunc(node.Spec.Taints, func(t v1.Taint) bool {
-		return t.Key == "node.kubernetes.io/unreachable" || t.Key == "node.kubernetes.io/not-ready"
+		return t.Key == v1.TaintNodeUnreachable || t.Key == v1.TaintNodeNotReady || t.Key == v1.TaintNodeOutOfService
 	})
 }
 

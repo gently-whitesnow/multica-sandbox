@@ -17,18 +17,26 @@ func TestSchedulingFailoverConfirmsBoundNode(t *testing.T) {
 		ready   v1.ConditionStatus
 		taint   string
 		replace bool
+		missing bool
 	}{
-		"maintenance":           {v1.ConditionTrue, "maintenance", false},
-		"node not ready":        {v1.ConditionFalse, "", true},
-		"unreachable taint":     {v1.ConditionTrue, "node.kubernetes.io/unreachable", true},
-		"node deleted":          {"", "", true},
-		"node lookup forbidden": {"", "", false},
+		"maintenance":           {ready: v1.ConditionTrue, taint: "maintenance"},
+		"cordon taint":          {ready: v1.ConditionTrue, taint: v1.TaintNodeUnschedulable},
+		"readiness unpublished": {},
+		"node not ready":        {ready: v1.ConditionFalse, replace: true},
+		"readiness unknown":     {ready: v1.ConditionUnknown, replace: true},
+		"unreachable taint":     {ready: v1.ConditionTrue, taint: v1.TaintNodeUnreachable, replace: true},
+		"out of service taint":  {ready: v1.ConditionTrue, taint: v1.TaintNodeOutOfService, replace: true},
+		"node deleted":          {missing: true, replace: true},
+		"node lookup forbidden": {missing: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newFixture(t)
 				old := seedSession(t, f, issueWorkdir, "seed", true)
-				nodeName := addNodeEvidence(t, f, old, tc.ready, tc.taint)
+				nodeName := f.pvc(t.Context(), old.name).Annotations[selectedNodeKey]
+				if !tc.missing {
+					nodeName = addNodeEvidence(t, f, old, tc.ready, tc.taint)
+				}
 				if name == "node lookup forbidden" {
 					f.coreFake.PrependReactor("get", "nodes", func(clienttest.Action) (bool, runtime.Object, error) {
 						return true, nil, apierrors.NewForbidden(v1.Resource("nodes"), nodeName, errors.New("no get permission"))
@@ -58,16 +66,15 @@ func TestSchedulingFailoverConfirmsBoundNode(t *testing.T) {
 func addNodeEvidence(t *testing.T, f *fixture, old session, ready v1.ConditionStatus, taint string) string {
 	t.Helper()
 	p := f.pvc(t.Context(), old.name)
-	if ready == "" {
-		return p.Annotations[selectedNodeKey]
-	}
 	// The last successful Pod's node takes precedence over the original
 	// provisioning hint. There is deliberately no Node for the hint.
 	p.Annotations[lastNodeKey] = "last-successful-node"
 	_, err := f.pvcs().Update(t.Context(), p, metav1.UpdateOptions{})
 	checkOK(t, err)
-	n := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: p.Annotations[lastNodeKey]},
-		Status: v1.NodeStatus{Conditions: []v1.NodeCondition{{Type: v1.NodeReady, Status: ready}}}}
+	n := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: p.Annotations[lastNodeKey]}}
+	if ready != "" {
+		n.Status.Conditions = []v1.NodeCondition{{Type: v1.NodeReady, Status: ready}}
+	}
 	if taint != "" {
 		n.Spec.Taints = []v1.Taint{{Key: taint, Value: "true", Effect: v1.TaintEffectNoSchedule}}
 	}
