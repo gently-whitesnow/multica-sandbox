@@ -104,6 +104,7 @@ func TestBoundDiskStartupTimeoutReplacesGeneration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t)
 		old := seedSession(t, f, issueWorkdir, "seed", true)
+		f.retainPod = true
 		f.beforePod = func(p *v1.Pod) {
 			if p.Spec.Volumes[0].PersistentVolumeClaim.ClaimName == old.name {
 				p.Status = v1.PodStatus{Phase: v1.PodPending, Conditions: []v1.PodCondition{
@@ -119,6 +120,10 @@ func TestBoundDiskStartupTimeoutReplacesGeneration(t *testing.T) {
 			t.Fatalf("replacement workdir = %q, reused=%t, session=%+v", id, reused, r.session)
 		}
 		assertSuperseded(t, f, old)
+		pods, err := f.core.Pods(f.config.Namespace).List(t.Context(), metav1.ListOptions{})
+		if len(must(t, pods, err).Items) != 2 {
+			t.Fatal("fallback fixture must keep the old Pod on its original workdir")
+		}
 		checkOK(t, r.Remove(t.Context()))
 	})
 }

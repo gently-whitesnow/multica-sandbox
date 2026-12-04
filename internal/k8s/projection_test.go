@@ -64,6 +64,7 @@ func TestWriteTreeValidatesBeforeStreamingTar(t *testing.T) {
 		}
 	}
 	if r.WriteTree(t.Context(), "/workspace", nil) == nil ||
+		r.WriteTree(t.Context(), root, map[string][]byte{"file": nil, "file/child": nil}) == nil ||
 		r.WriteTree(t.Context(), root, map[string][]byte{"large": make([]byte, (16<<20)+1)}) == nil || calls != 1 {
 		t.Fatal("invalid tree projection reached exec")
 	}
