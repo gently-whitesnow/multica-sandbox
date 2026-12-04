@@ -31,6 +31,24 @@ answers 200 once at least one workspace is registered and recovered, else 503;
 `sandbox_workspaces_ready` exposes the count. No mutating endpoint is added: the
 metrics listener is reachable from the execution network, signals are not.
 
+**Graceful retirement (`io.multica-sandbox.retire-contract=1`).** As an additive
+capability (leaving `deploy-contract=1` unchanged for older deploy tooling),
+`SIGHUP` shares one ordered signal stream with `SIGUSR1`/`SIGUSR2`. On `SIGHUP`,
+the controller stops claiming, keeps heartbeats, relays, status polling, outbox
+replay and workspace revocation active (skipping only registration of newly
+discovered workspaces), and exits `0` once `active == 0` and queued terminal
+reports are empty. Quarantined reports in `outbox/failed` are not acknowledged
+and block a clean exit with a non-zero error. Operators must disable the
+container restart policy (e.g. `docker update --restart=no`) before sending
+`SIGHUP` so a cleanly exited controller is not restarted undrained, and restore
+it on rollback. Send `SIGUSR2` to cancel retirement only after observing
+`sandbox_claims_draining=1` / retirement state, because Unix signals can
+coalesce. Parallel blue/green handover on one logical `runtime_id` remains
+blocked on Multica server support (generation/instance-scoped liveness and
+recovery, or separate physical runtimes behind one logical alias), because
+`FailStaleTasks` currently relies on `runtime.last_seen_at` and a healthy peer's
+heartbeat masks a dead retiring instance.
+
 **Release artifact.** `images.yml` stays manual. Each image also gets OCI revision
 and source labels and a `release-<image>-<os>-<arch>` artifact with commit, ref,
 image, digest and platform.
