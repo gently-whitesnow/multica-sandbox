@@ -21,13 +21,16 @@ ENTRYPOINT ["/sandbox-helper"]
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS k8s
 COPY --from=build --chmod=0555 /controller /usr/local/bin/sandbox-controller
 LABEL io.multica-sandbox.deploy-contract="1"
+LABEL io.multica-sandbox.retire-contract="1"
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/sandbox-controller"]
 
 FROM docker:29.2.1-cli@sha256:cab69e2d0a1a2ea9a1ce1060252f439e83483ae41ec09317aecb33b08a0656a5
 COPY --from=build /controller /usr/local/bin/sandbox-controller
 # Deploy contract 1 (ADR 0031): SIGUSR1 drains claims, SIGUSR2 resumes, the metrics
-# listener answers /readyz. The host deploy controller reads this label.
+# listener answers /readyz. Additive retire-contract 1: SIGHUP gracefully retires
+# (disable container restart policy before SIGHUP; restore on rollback).
 LABEL io.multica-sandbox.deploy-contract="1"
+LABEL io.multica-sandbox.retire-contract="1"
 ENTRYPOINT ["/usr/local/bin/sandbox-controller"]
 CMD []

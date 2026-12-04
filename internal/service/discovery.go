@@ -27,6 +27,9 @@ func (f *fleet) sync(ctx context.Context) error {
 			f.remove(ws, rt)
 		}
 	}
+	if f.retiring {
+		return nil
+	}
 	sort.Slice(workspaces, func(i, j int) bool { return workspaces[i].ID < workspaces[j].ID })
 	for _, ws := range workspaces {
 		if f.ready[ws.ID] != "" {
