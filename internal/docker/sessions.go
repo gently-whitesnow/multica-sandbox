@@ -407,12 +407,14 @@ func (s *Sessions) collectStatus(ctx context.Context, owner string, byIssue bool
 			removeCandidate(c)
 		}
 	}
-	for _, c := range candidates {
-		if !s.allowed() || ctx.Err() != nil || kept <= s.Max {
-			break
-		}
-		if !c.gone {
-			removeCandidate(c)
+	if err == nil {
+		for _, c := range candidates {
+			if !s.allowed() || ctx.Err() != nil || kept <= s.Max {
+				break
+			}
+			if !c.gone {
+				removeCandidate(c)
+			}
 		}
 	}
 	// A mirror failure does not hold back the volumes' collection.

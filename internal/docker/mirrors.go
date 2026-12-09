@@ -533,7 +533,7 @@ func (m *Mirrors) drop(ctx context.Context, volume string, mirrors []idleMirror,
 			unlock()
 		}
 	}
-	if m.Shared && m.hasMirrorContainer(ctx, "label="+mirrorVolLabel+"="+volume) {
+	if m.Shared && (m.hasMirrorContainer(ctx, "label="+mirrorVolLabel+"="+volume) || len(keys) > 0 && m.hasMirrorContainer(ctx, "volume="+volume)) {
 		release()
 		return lockErr
 	}

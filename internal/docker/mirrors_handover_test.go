@@ -141,3 +141,69 @@ func TestSharedMirrorsCoordinateUseRefreshAndDrop(t *testing.T) {
 		t.Fatalf("fetch count after peer drop = %d; want 2", got)
 	}
 }
+
+func TestSharedMirrorDropSkipsMountedVolume(t *testing.T) {
+	dir := t.TempDir()
+	const daemon = "10000000-0000-4000-8000-000000000001"
+	const ws = "ws-1"
+	key, _ := repo.MirrorKey("https://git.example.test/org/repo.git")
+	m := &Mirrors{
+		Workloads: &Projected{Backend: Backend{Owner: "10000000-0000-4000-8000-000000000002", SessionOwner: daemon}, Helper: "helper:test"},
+		Dir:       dir,
+		Shared:    true,
+	}
+	vol := m.volumeName(ws)
+	if err := os.MkdirAll(filepath.Join(dir, vol), 0700); err != nil {
+		t.Fatal(err)
+	}
+	stamp := filepath.Join(dir, vol, key)
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.WriteFile(stamp, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(stamp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	mountedFlag := filepath.Join(dir, "mounted")
+	if err := os.WriteFile(mountedFlag, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	dockerStub := `#!/bin/sh
+if [ "$1" = "ps" ]; then
+  if [ -f "` + mountedFlag + `" ] && printf '%s\n' "$@" | grep -q "volume=` + vol + `"; then
+    printf 'surviving-attempt\n'
+  fi
+  exit 0
+fi
+if [ "$1" = "run" ]; then
+  printf '{"freed":10,"size":0,"failed":0,"mirrors":{}}\n'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(dockerStub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// While a container mounts the mirror volume, drop must skip removing the key.
+	var r Reclaim
+	if err := m.drop(t.Context(), vol, []idleMirror{{volume: vol, key: key, used: old}}, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Mirrors != 0 {
+		t.Fatalf("dropped %d mirrors while volume was mounted; want 0", r.Mirrors)
+	}
+	if _, err := os.Stat(stamp); err != nil {
+		t.Fatalf("stamp removed while volume was mounted: %v", err)
+	}
+
+	// Once the container is cleaned up, drop proceeds.
+	_ = os.Remove(mountedFlag)
+	if err := m.drop(t.Context(), vol, []idleMirror{{volume: vol, key: key, used: old}}, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Mirrors != 1 {
+		t.Fatalf("dropped %d mirrors after unmount; want 1", r.Mirrors)
+	}
+}

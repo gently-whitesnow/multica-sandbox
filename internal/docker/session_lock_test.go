@@ -146,3 +146,51 @@ exit 0
 		t.Fatalf("closed-newer should have been removed: %v", err)
 	}
 }
+
+func TestCollectSkipsMaxPassWhenGoneRemovalErrors(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "removed.log")
+	dockerStub := `#!/bin/sh
+if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
+  printf 'open-older ws/agent/i-open\nclosed-newer ws/agent/i-closed\n'
+elif [ "$1" = "volume" ] && [ "$2" = "rm" ]; then
+  printf '%s\n' "$4" >> "` + logFile + `"
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(dockerStub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	now := time.Now()
+	for name, ts := range map[string]time.Time{"open-older": now.Add(-40 * time.Minute), "closed-newer": now.Add(-20 * time.Minute)} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Make closed-newer.gc a non-empty directory so os.Remove fails after docker volume rm succeeds.
+	gcDir := filepath.Join(dir, "closed-newer.gc")
+	if err := os.MkdirAll(filepath.Join(gcDir, "keep"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := &Sessions{
+		Dir:   dir,
+		TTL:   2 * time.Hour,
+		Grace: 10 * time.Minute,
+		Max:   1,
+		Closed: func(_ context.Context, _ string, _ []string) map[string]time.Time {
+			return map[string]time.Time{"i-closed": now.Add(-30 * time.Minute)}
+		},
+	}
+	if err := s.collect(t.Context(), "owner", true); err == nil {
+		t.Fatal("expected error from removing non-empty .gc dir")
+	}
+	removed, _ := os.ReadFile(logFile)
+	if string(removed) != "closed-newer\n" {
+		t.Fatalf("removed volumes = %q; want only closed-newer", string(removed))
+	}
+}
