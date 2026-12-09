@@ -108,7 +108,7 @@ func (w *dockerWorkloads) configureMirrors(git *repo.Relay) (repo.Mirror, error)
 }
 
 func (w *dockerWorkloads) startMaintenance(ctx context.Context) {
-	if w.Sessions != nil && w.config.Handover == nil {
+	if w.Sessions != nil {
 		log := w.config.logger()
 		go w.Sessions.Sweep(ctx, w.config.Daemon, func(err error) { log.Warn("session sweep failed", "error", err.Error()) })
 	}

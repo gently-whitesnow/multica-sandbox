@@ -52,6 +52,10 @@ func configureSessions(ctx context.Context, c Config, stateDir string, api issue
 	if c.Handover != nil {
 		workloads.Sessions.Dir = filepath.Join(c.Handover.Dir, "sessions")
 		workloads.Sessions.Shared = true
+		workloads.Sessions.ContainerOwner = workloads.Owner
+		if c.handover != nil {
+			workloads.Sessions.Allow = c.handover.turn.holds
+		}
 	}
 	if err := os.MkdirAll(workloads.Sessions.Dir, 0700); err != nil {
 		return err
@@ -76,6 +80,10 @@ func referenceMirrors(c MirrorsConfig, stateDir string, workloads *docker.Projec
 	}
 	m := &docker.Mirrors{Workloads: workloads, Git: git, Dir: filepath.Join(stateDir, "mirrors"), Refresh: refresh, Wait: wait, Timeout: timeout, TTL: ttl,
 		Report: func(err error) { log.Warn("reference mirror failed", "error", err.Error()) }}
+	if sessions.Shared {
+		m.Dir = filepath.Join(filepath.Dir(sessions.Dir), "mirrors")
+		m.Shared = true
+	}
 	if disk := sessions.Disk; disk != nil {
 		m.Low = func() bool { d, err := disk(); return err == nil && d.Total > 0 && pool.DiskLow(d) }
 	}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/controller"
@@ -348,6 +349,11 @@ type claimTurn struct {
 	path    string
 	journal *instance.Journal
 	unlock  func()
+	held    atomic.Bool
+}
+
+func (c *claimTurn) holds() bool {
+	return c.held.Load()
 }
 
 func (c *claimTurn) acquire() (bool, error) {
@@ -362,6 +368,7 @@ func (c *claimTurn) acquire() (bool, error) {
 		return false, err
 	}
 	c.unlock = unlock
+	c.held.Store(true)
 	return true, nil
 }
 
@@ -384,6 +391,7 @@ func (c *claimTurn) releaseWhenSettled() error {
 
 func (c *claimTurn) release() {
 	if c.unlock != nil {
+		c.held.Store(false)
 		c.unlock()
 		c.unlock = nil
 	}

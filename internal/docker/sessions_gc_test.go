@@ -40,7 +40,7 @@ func TestSessionPlanByIssueState(t *testing.T) {
 	s.busy = map[string]bool{"busy": true}
 	old := checked.Add(-time.Hour)
 	closed := map[string]time.Time{"w1/i-done": old, "w1/i-cancelled": old, "w1/i-busy": old, "w1/i-reused": old, "w1/i-done2": old, "w1/i-recent": checked}
-	doomed, err := s.plan(labels, closed, checked)
+	doomed, err := s.plan(t.Context(), labels, closed, checked)
 	slices.Sort(doomed)
 	// Closed past grace and idle since the check goes; unknown, recent, busy, reused and other workspaces stay.
 	if err != nil || !slices.Equal(doomed, []string{"cancelled", "done", "expired"}) {
@@ -52,7 +52,7 @@ func TestSessionPlanByIssueState(t *testing.T) {
 	s.busy = nil
 	s.Max = 3
 	delete(labels, "expired")
-	doomed, _ = s.plan(labels, nil, checked)
+	doomed, _ = s.plan(t.Context(), labels, nil, checked)
 	// Beyond Max the least recently used go; volumes without a record count as used now.
 	if len(doomed) != len(labels)-3 || slices.Contains(doomed, "unrecorded") || slices.Contains(doomed, "reused") {
 		t.Fatalf("cap doomed %v", doomed)

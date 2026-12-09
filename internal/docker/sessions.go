@@ -42,6 +42,10 @@ var pressureEvery = time.Minute
 type Sessions struct {
 	Dir        string
 	Shared     bool
+	// ContainerOwner labels transient helper containers when retained volumes use a shared owner.
+	ContainerOwner string
+	// Allow, when set on Shared sessions, gates collection to the slot holding the claim lock.
+	Allow      func() bool
 	TTL, Grace time.Duration
 	Interval   time.Duration
 	Max        int
@@ -233,7 +237,36 @@ func (s *Sessions) list(ctx context.Context, owner string) (map[string]string, e
 	return labels, nil
 }
 
+func (s *Sessions) containerOwner(owner string) string {
+	if s.ContainerOwner != "" {
+		return s.ContainerOwner
+	}
+	return owner
+}
+
+func (s *Sessions) lockGC() (func(), bool, error) {
+	if !s.Shared {
+		return func() {}, true, nil
+	}
+	if s.Allow != nil && !s.Allow() {
+		return nil, false, nil
+	}
+	unlock, err := instance.Lock(filepath.Join(s.Dir, "gc.lock"))
+	if errors.Is(err, instance.ErrInUse) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return unlock, true, nil
+}
+
 func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) error {
+	unlock, ok, err := s.lockGC()
+	if err != nil || !ok {
+		return err
+	}
+	defer unlock()
 	labels, err := s.list(ctx, owner)
 	if err != nil {
 		return err
@@ -243,7 +276,7 @@ func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) erro
 		closed = s.closed(ctx, labels)
 	}
 	before := s.available()
-	doomed, err := s.plan(labels, closed, checked)
+	doomed, err := s.plan(ctx, labels, closed, checked)
 	lifetime := Reclaim{Trigger: "lifetime"}
 	for _, name := range doomed {
 		rmErr := s.remove(ctx, name)
@@ -252,12 +285,8 @@ func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) erro
 		}
 		err = errors.Join(err, rmErr)
 		delete(labels, name)
+		s.unreserve(name)
 	}
-	s.mu.Lock()
-	for _, name := range doomed {
-		delete(s.busy, name)
-	}
-	s.mu.Unlock()
 	// A mirror failure does not hold back the volumes' collection.
 	var mirrorErr error
 	if byIssue && s.Mirrors != nil {
@@ -288,6 +317,11 @@ func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) erro
 // mirrors, least recently used first, until the disk reaches the resume watermark. Busy
 // volumes and mirrors in use stay.
 func (s *Sessions) relieve(ctx context.Context, owner string) error {
+	unlock, ok, err := s.lockGC()
+	if err != nil || !ok {
+		return err
+	}
+	defer unlock()
 	d, err := s.disk()
 	if err != nil || !pool.DiskLow(d) {
 		return err
@@ -333,7 +367,7 @@ func (s *Sessions) budget(ctx context.Context, owner string, labels map[string]s
 		sizes[name] = record.Size
 	}
 	for _, v := range idle {
-		if _, current := s.record(v.name); current || !s.reserve(v) {
+		if _, current := s.record(v.name); current || !s.reserve(ctx, v) {
 			continue
 		}
 		u, ok, gcErr := s.gc(ctx, owner, v.name, false)
@@ -373,7 +407,7 @@ func (s *Sessions) prune(ctx context.Context, owner string, idle []idleVolume, c
 		if ctx.Err() != nil || !v.used.Before(cutoff) || enough() {
 			break
 		}
-		if record, current := s.record(v.name); current && record.Pruned || !s.reserve(v) {
+		if record, current := s.record(v.name); current && record.Pruned || !s.reserve(ctx, v) {
 			continue
 		}
 		u, ok, gcErr := s.gc(ctx, owner, v.name, true)
@@ -428,7 +462,7 @@ func (s *Sessions) reclaim(ctx context.Context, c reclaimable, r *Reclaim) error
 
 // evict removes one idle volume unless an attempt took it meanwhile.
 func (s *Sessions) evict(ctx context.Context, v idleVolume, r *Reclaim) error {
-	if ctx.Err() != nil || !s.reserve(v) {
+	if ctx.Err() != nil || !s.reserve(ctx, v) {
 		return nil
 	}
 	err := s.remove(ctx, v.name)
@@ -457,7 +491,7 @@ func (s *Sessions) gc(ctx context.Context, owner, name string, prune bool) (help
 		mode = "prune"
 	}
 	var u helperUsage
-	out, err := commandWithin(ctx, gcTimeout, "run", "--rm", "--name", container, "--label", ownerLabel+"="+owner, "--pull=never", "--runtime=runc",
+	out, err := commandWithin(ctx, gcTimeout, "run", "--rm", "--name", container, "--label", ownerLabel+"="+s.containerOwner(owner), "--pull=never", "--runtime=runc",
 		"--network=none", "--read-only", "--user="+AttemptUser, "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
 		"--memory=64m", "--pids-limit=16", "--log-driver=none", "--mount=type=volume,source="+name+",target=/work,volume-nocopy",
 		"--entrypoint", "/sandbox-helper", s.Helper, mode, "/work")
@@ -528,22 +562,46 @@ func (s *Sessions) used(name string) (time.Time, error) {
 }
 
 // reserve marks an idle volume busy unless an attempt holds it or used it since listed.
-func (s *Sessions) reserve(v idleVolume) bool {
+func (s *Sessions) reserve(ctx context.Context, v idleVolume) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.busy == nil {
 		s.busy = map[string]bool{}
 	}
 	if info, err := os.Stat(filepath.Join(s.Dir, v.name)); s.busy[v.name] || err != nil || info.ModTime().After(v.used) {
+		s.mu.Unlock()
 		return false
 	}
 	s.busy[v.name] = true
+	s.mu.Unlock()
+	if !s.Shared {
+		return true
+	}
+	unlock := s.lockVolume(ctx, v.name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if unlock == nil {
+		delete(s.busy, v.name)
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(s.Dir, v.name)); err != nil || info.ModTime().After(v.used) {
+		unlock()
+		delete(s.busy, v.name)
+		return false
+	}
+	if s.locks == nil {
+		s.locks = map[string]func(){}
+	}
+	s.locks[v.name] = unlock
 	return true
 }
 
 // unreserve frees a volume without recording a use.
 func (s *Sessions) unreserve(name string) {
 	s.mu.Lock()
+	if unlock := s.locks[name]; unlock != nil {
+		unlock()
+		delete(s.locks, name)
+	}
 	delete(s.busy, name)
 	s.mu.Unlock()
 }
@@ -601,7 +659,7 @@ func sessionIssue(label string) (string, string, bool) {
 // plan reserves and returns the idle volumes to remove: past the TTL, of issues
 // closed Grace before checked and unused since, then the least recently used
 // beyond Max. Busy volumes stay.
-func (s *Sessions) plan(labels map[string]string, closed map[string]time.Time, checked time.Time) ([]string, error) {
+func (s *Sessions) plan(ctx context.Context, labels map[string]string, closed map[string]time.Time, checked time.Time) ([]string, error) {
 	type idle struct {
 		name string
 		used time.Time
@@ -609,7 +667,6 @@ func (s *Sessions) plan(labels map[string]string, closed map[string]time.Time, c
 	}
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.busy == nil {
 		s.busy = map[string]bool{}
 	}
@@ -620,6 +677,7 @@ func (s *Sessions) plan(labels map[string]string, closed map[string]time.Time, c
 		}
 		used, err := s.used(name)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		workspace, issue, _ := sessionIssue(label)
@@ -631,7 +689,7 @@ func (s *Sessions) plan(labels map[string]string, closed map[string]time.Time, c
 		candidates = append(candidates, idle{name, used, gone})
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].used.Before(candidates[j].used) })
-	doomed := []string{}
+	selected := []idle{}
 	for _, c := range candidates {
 		if !c.gone && kept > s.Max {
 			c.gone = true
@@ -640,8 +698,38 @@ func (s *Sessions) plan(labels map[string]string, closed map[string]time.Time, c
 		if c.gone {
 			// Reserved while collecting, so no run starts on a volume being removed.
 			s.busy[c.name] = true
-			doomed = append(doomed, c.name)
+			selected = append(selected, c)
 		}
+	}
+	s.mu.Unlock()
+	if !s.Shared {
+		doomed := make([]string, len(selected))
+		for i, c := range selected {
+			doomed[i] = c.name
+		}
+		return doomed, nil
+	}
+	doomed := []string{}
+	for _, c := range selected {
+		unlock := s.lockVolume(ctx, c.name)
+		s.mu.Lock()
+		if unlock == nil {
+			delete(s.busy, c.name)
+			s.mu.Unlock()
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(s.Dir, c.name)); err != nil || info.ModTime().After(c.used) {
+			unlock()
+			delete(s.busy, c.name)
+			s.mu.Unlock()
+			continue
+		}
+		if s.locks == nil {
+			s.locks = map[string]func(){}
+		}
+		s.locks[c.name] = unlock
+		s.mu.Unlock()
+		doomed = append(doomed, c.name)
 	}
 	return doomed, nil
 }

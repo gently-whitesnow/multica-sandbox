@@ -47,3 +47,49 @@ func TestSharedSessionWaitsForPreviousController(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSharedSessionGCSkipsPeerLockedVolumeAndRespectsAllow(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	old := time.Now().Add(-2 * time.Hour)
+	for _, name := range []string{"peer-busy", "idle-expired"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	peerLock, err := instance.Lock(filepath.Join(dir, "peer-busy.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerLock()
+
+	allowed := false
+	s := &Sessions{Dir: dir, Shared: true, TTL: time.Hour, Max: 10, Allow: func() bool { return allowed }}
+	if _, ok, err := s.lockGC(); err != nil || ok {
+		t.Fatalf("lockGC when Allow=false = %v, %v; want false, nil", ok, err)
+	}
+	allowed = true
+	labels := map[string]string{"peer-busy": "ws/agent/1", "idle-expired": "ws/agent/2"}
+	doomed, err := s.plan(t.Context(), labels, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doomed) != 1 || doomed[0] != "idle-expired" {
+		t.Fatalf("doomed = %v; want [idle-expired]", doomed)
+	}
+	s.unreserve("idle-expired")
+	if s.reserve(t.Context(), idleVolume{name: "peer-busy", used: old}) {
+		t.Fatal("reserve succeeded on volume locked by peer slot")
+	}
+	if !s.reserve(t.Context(), idleVolume{name: "idle-expired", used: old}) {
+		t.Fatal("reserve failed on unlocked idle volume")
+	}
+	s.unreserve("idle-expired")
+}

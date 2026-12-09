@@ -154,8 +154,8 @@ func (c Config) checkHandover() error {
 	if !filepath.IsAbs(h.Dir) || filepath.Clean(h.Dir) != h.Dir || h.Dir == "/" || (h.Slot != "blue" && h.Slot != "green") {
 		return fmt.Errorf("handover needs a shared absolute directory and a blue or green slot")
 	}
-	if c.Kubernetes != nil || c.OpenCode == nil || c.OpenCode.Sessions == nil || c.OpenCode.Mirrors != nil {
-		return fmt.Errorf("experimental handover requires Docker/OpenCode with sessions and without mirrors")
+	if c.Kubernetes != nil || c.OpenCode == nil || c.OpenCode.Sessions == nil {
+		return fmt.Errorf("experimental handover requires Docker/OpenCode with sessions")
 	}
 	return nil
 }
