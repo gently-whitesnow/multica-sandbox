@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"time"
 )
 
@@ -46,8 +47,16 @@ func main() {
 }
 
 // initialize hands a fresh volume root to the attempt user. With only CAP_CHOWN the
-// mode changes first, while root still owns the directory.
+// mode changes first, while root still owns the directory; an already-initialized root
+// returns immediately without chmod (which requires CAP_FOWNER on a non-root inode).
 func initialize(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Uid == attemptUser && stat.Gid == attemptUser && info.Mode().Perm() == 0700 {
+		return nil
+	}
 	if err := os.Chmod(dir, 0700); err != nil {
 		return err
 	}

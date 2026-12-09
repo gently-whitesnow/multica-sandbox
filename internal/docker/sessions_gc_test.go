@@ -40,19 +40,30 @@ func TestSessionPlanByIssueState(t *testing.T) {
 	s.busy = map[string]bool{"busy": true}
 	old := checked.Add(-time.Hour)
 	closed := map[string]time.Time{"w1/i-done": old, "w1/i-cancelled": old, "w1/i-busy": old, "w1/i-reused": old, "w1/i-done2": old, "w1/i-recent": checked}
-	doomed, err := s.plan(labels, closed, checked)
+	candidates, err := s.candidates(labels, closed, checked)
+	doomed := []string{}
+	for _, c := range candidates {
+		if c.gone {
+			doomed = append(doomed, c.name)
+		}
+	}
 	slices.Sort(doomed)
 	// Closed past grace and idle since the check goes; unknown, recent, busy, reused and other workspaces stay.
 	if err != nil || !slices.Equal(doomed, []string{"cancelled", "done", "expired"}) {
 		t.Fatalf("doomed %v %v", doomed, err)
 	}
-	if !s.busy["done"] || !s.busy["busy"] || s.busy["open"] {
-		t.Fatal("removal not reserved")
-	}
 	s.busy = nil
 	s.Max = 3
 	delete(labels, "expired")
-	doomed, _ = s.plan(labels, nil, checked)
+	candidates, _ = s.candidates(labels, nil, checked)
+	kept := len(labels)
+	doomed = nil
+	for _, c := range candidates {
+		if kept > s.Max {
+			doomed = append(doomed, c.name)
+			kept--
+		}
+	}
 	// Beyond Max the least recently used go; volumes without a record count as used now.
 	if len(doomed) != len(labels)-3 || slices.Contains(doomed, "unrecorded") || slices.Contains(doomed, "reused") {
 		t.Fatalf("cap doomed %v", doomed)
@@ -83,12 +94,12 @@ func TestSweepRunsAtStartAndEveryInterval(t *testing.T) {
 	var calls, reports atomic.Int32
 	done := make(chan struct{})
 	go func() {
-		sweep(ctx, 10*time.Millisecond, time.Hour, func(context.Context) error {
+		sweep(ctx, 10*time.Millisecond, time.Hour, nil, func(context.Context) (bool, error) {
 			if calls.Add(1) >= 3 {
 				cancel()
 			}
-			return errors.New("docker unavailable")
-		}, nil, func(error) { reports.Add(1) })
+			return true, errors.New("docker unavailable")
+		}, nil, nil, func(error) { reports.Add(1) })
 		close(done)
 	}()
 	select {
@@ -266,12 +277,12 @@ func TestSweepPrunesAgedArtifactsAndBoundsBytes(t *testing.T) {
 func TestSweepRelievesBetweenCollections(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var relieved atomic.Int32
-	go sweep(ctx, time.Hour, 5*time.Millisecond, func(context.Context) error { return nil }, func(context.Context) error {
+	go sweep(ctx, time.Hour, 5*time.Millisecond, nil, func(context.Context) (bool, error) { return true, nil }, func(context.Context) error {
 		if relieved.Add(1) == 2 {
 			cancel()
 		}
 		return nil
-	}, func(error) {})
+	}, nil, func(error) {})
 	select {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):

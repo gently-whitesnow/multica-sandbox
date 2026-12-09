@@ -200,3 +200,16 @@ func TestStandbyRecoversItsOwnAttemptsWithoutClaimLock(t *testing.T) {
 		t.Fatal("standby did not settle its own journal independently of claims")
 	}
 }
+
+func TestCheckHandoverAllowsMirrors(t *testing.T) {
+	c := Config{
+		Handover: &HandoverConfig{Dir: "/var/lib/handover", Slot: "blue"},
+		OpenCode: &OpenCodeConfig{
+			Sessions: &SessionsConfig{TTL: "24h", Max: 4},
+			Mirrors:  &MirrorsConfig{Refresh: "15m", Wait: "2m", Timeout: "10m", TTL: "720h"},
+		},
+	}
+	if err := c.checkHandover(); err != nil {
+		t.Fatalf("checkHandover with mirrors = %v; want nil", err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,12 @@ var pressureEvery = time.Minute
 type Sessions struct {
 	Dir        string
 	Shared     bool
+	// ContainerOwner labels transient helper containers when retained volumes use a shared owner.
+	ContainerOwner string
+	// Allow, when set on Shared sessions, gates collection to the slot holding the claim lock.
+	Allow func() bool
+	// Wake, when set, triggers an immediate collect pass when a slot acquires the active role.
+	Wake       <-chan struct{}
 	TTL, Grace time.Duration
 	Interval   time.Duration
 	Max        int
@@ -60,9 +67,10 @@ type Sessions struct {
 	Mirrors *Mirrors
 	// Reclaimed receives each collection that pruned or removed volumes or mirrors.
 	Reclaimed func(Reclaim)
-	mu        sync.Mutex
-	busy      map[string]bool
-	locks     map[string]func()
+	mu      sync.Mutex
+	busy    map[string]bool
+	locks   map[string]func()
+	stuckGC map[string]string
 }
 
 // Reclaim summarizes one collection. Trigger is lifetime (TTL, closed issue, Max), age
@@ -109,6 +117,7 @@ func (s *Sessions) acquire(ctx context.Context, name string) bool {
 }
 
 func (s *Sessions) tryAcquire(ctx context.Context, name string) bool {
+	s.reapStuck(ctx, name)
 	s.mu.Lock()
 	if s.busy[name] || ctx.Err() != nil {
 		s.mu.Unlock()
@@ -120,20 +129,73 @@ func (s *Sessions) tryAcquire(ctx context.Context, name string) bool {
 	s.busy[name] = true
 	s.mu.Unlock()
 	if !s.Shared {
+		_ = s.touch(name)
 		return true
 	}
 	unlock := s.lockVolume(ctx, name)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if unlock == nil {
 		delete(s.busy, name)
+		s.mu.Unlock()
 		return false
 	}
 	if s.locks == nil {
 		s.locks = map[string]func(){}
 	}
 	s.locks[name] = unlock
+	s.mu.Unlock()
+	_ = s.touch(name)
 	return true
+}
+
+func (s *Sessions) reapStuck(ctx context.Context, name string) {
+	s.mu.Lock()
+	container := s.stuckGC[name]
+	s.mu.Unlock()
+	if container == "" {
+		return
+	}
+	data, err := command(ctx, "ps", "-aq", "--filter", "name=^/"+container+"$")
+	if err != nil || len(strings.Fields(string(data))) != 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.stuckGC[name] == container {
+		delete(s.stuckGC, name)
+		if unlock := s.locks[name]; unlock != nil {
+			unlock()
+			delete(s.locks, name)
+		}
+		delete(s.busy, name)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Sessions) reapAllStuck(ctx context.Context) {
+	s.mu.Lock()
+	names := make([]string, 0, len(s.stuckGC))
+	for name := range s.stuckGC {
+		names = append(names, name)
+	}
+	s.mu.Unlock()
+	for _, name := range names {
+		s.reapStuck(ctx, name)
+	}
+	if s.Mirrors != nil {
+		s.Mirrors.reapDropStuck(ctx)
+	}
+}
+// TouchSession records a fresh last-use timestamp for a recovered session volume.
+func TouchSession(dir, name string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		return err
+	}
+	now := time.Now()
+	return os.Chtimes(path, now, now)
 }
 
 // A dead controller releases its flock before Docker
@@ -189,10 +251,22 @@ func (s *Sessions) Sweep(ctx context.Context, owner string, report func(error)) 
 	if s.Disk != nil {
 		relieve = func(ctx context.Context) error { return s.relieve(ctx, owner) }
 	}
-	sweep(ctx, s.Interval, pressureEvery, func(ctx context.Context) error { return s.collect(ctx, owner, true) }, relieve, report)
+	sweep(ctx, s.Interval, pressureEvery, s.Wake,
+		func(ctx context.Context) (bool, error) {
+			s.reapAllStuck(ctx)
+			return s.collectStatus(ctx, owner, true)
+		},
+		func(ctx context.Context) error {
+			s.reapAllStuck(ctx)
+			if relieve != nil {
+				return relieve(ctx)
+			}
+			return nil
+		},
+		s.allowed, report)
 }
 
-func sweep(ctx context.Context, every, pressure time.Duration, collect, relieve func(context.Context) error, report func(error)) {
+func sweep(ctx context.Context, every, pressure time.Duration, wake <-chan struct{}, collect func(context.Context) (bool, error), relieve func(context.Context) error, allowed func() bool, report func(error)) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	var pressured <-chan time.Time
@@ -201,20 +275,46 @@ func sweep(ctx context.Context, every, pressure time.Duration, collect, relieve 
 		defer p.Stop()
 		pressured = p.C
 	}
-	run := func(f func(context.Context) error) {
-		if err := f(ctx); err != nil && ctx.Err() == nil {
+	var retry <-chan time.Time
+	var retryTicker *time.Ticker
+	stopRetry := func() {
+		if retryTicker != nil {
+			retryTicker.Stop()
+			retryTicker = nil
+			retry = nil
+		}
+	}
+	defer stopRetry()
+	runCollect := func(wantRetry bool) {
+		ok, err := collect(ctx)
+		if err != nil && ctx.Err() == nil {
+			report(err)
+		}
+		if ok || (allowed != nil && !allowed()) {
+			stopRetry()
+		} else if wantRetry && retryTicker == nil {
+			retryTicker = time.NewTicker(5 * time.Second)
+			retry = retryTicker.C
+		}
+	}
+	runRelieve := func() {
+		if err := relieve(ctx); err != nil && ctx.Err() == nil {
 			report(err)
 		}
 	}
-	run(collect)
+	runCollect(false)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
+			runCollect(true)
+		case <-retry:
+			runCollect(true)
 		case <-ticker.C:
-			run(collect)
+			runCollect(false)
 		case <-pressured:
-			run(relieve)
+			runRelieve()
 		}
 	}
 }
@@ -233,39 +333,96 @@ func (s *Sessions) list(ctx context.Context, owner string) (map[string]string, e
 	return labels, nil
 }
 
+func (s *Sessions) containerOwner(owner string) string {
+	if s.ContainerOwner != "" {
+		return s.ContainerOwner
+	}
+	return owner
+}
+
+func (s *Sessions) allowed() bool {
+	return !s.Shared || s.Allow == nil || s.Allow()
+}
+
+func (s *Sessions) lockGC() (func(), bool, error) {
+	if !s.Shared {
+		return func() {}, true, nil
+	}
+	if !s.allowed() {
+		return nil, false, nil
+	}
+	unlock, err := instance.Lock(filepath.Join(s.Dir, "gc.lock"))
+	if errors.Is(err, instance.ErrInUse) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return unlock, true, nil
+}
+
 func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) error {
+	_, err := s.collectStatus(ctx, owner, byIssue)
+	return err
+}
+
+func (s *Sessions) collectStatus(ctx context.Context, owner string, byIssue bool) (bool, error) {
+	unlock, ok, err := s.lockGC()
+	if err != nil || !ok {
+		return false, err
+	}
+	defer unlock()
 	labels, err := s.list(ctx, owner)
 	if err != nil {
-		return err
+		return true, err
 	}
 	checked, closed := time.Now(), map[string]time.Time{}
 	if byIssue && s.Closed != nil {
 		closed = s.closed(ctx, labels)
 	}
 	before := s.available()
-	doomed, err := s.plan(labels, closed, checked)
+	candidates, err := s.candidates(labels, closed, checked)
+	kept := len(labels)
 	lifetime := Reclaim{Trigger: "lifetime"}
-	for _, name := range doomed {
-		rmErr := s.remove(ctx, name)
+	removeCandidate := func(c sessionCandidate) {
+		s.reapStuck(ctx, c.name)
+		if !s.reserve(ctx, idleVolume{c.name, c.used}) {
+			return
+		}
+		rmErr := s.remove(ctx, c.name)
 		if rmErr == nil {
 			lifetime.Removed++
+			kept--
+			delete(labels, c.name)
 		}
 		err = errors.Join(err, rmErr)
-		delete(labels, name)
+		s.unreserve(c.name)
 	}
-	s.mu.Lock()
-	for _, name := range doomed {
-		delete(s.busy, name)
+	// First remove expired and closed-issue sessions, then apply the Max LRU cap to what remains.
+	for _, c := range candidates {
+		if !s.allowed() || ctx.Err() != nil {
+			break
+		}
+		if c.gone {
+			removeCandidate(c)
+		}
 	}
-	s.mu.Unlock()
+	for _, c := range candidates {
+		if err != nil || !s.allowed() || ctx.Err() != nil || kept <= s.Max {
+			break
+		}
+		if !c.gone {
+			removeCandidate(c)
+		}
+	}
 	// A mirror failure does not hold back the volumes' collection.
 	var mirrorErr error
-	if byIssue && s.Mirrors != nil {
-		mirrorErr = s.Mirrors.expire(ctx, &lifetime)
+	if byIssue && s.Mirrors != nil && s.allowed() {
+		mirrorErr = s.Mirrors.expire(ctx, &lifetime, s.allowed)
 	}
 	s.reclaimed(lifetime, before)
-	if !byIssue || err != nil {
-		return errors.Join(err, mirrorErr)
+	if !byIssue || err != nil || !s.allowed() {
+		return true, errors.Join(err, mirrorErr)
 	}
 	if s.ArtifactAge > 0 {
 		before, age := s.available(), Reclaim{Trigger: "age"}
@@ -275,19 +432,24 @@ func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) erro
 		}
 		s.reclaimed(age, before)
 		if err != nil {
-			return errors.Join(err, mirrorErr)
+			return true, errors.Join(err, mirrorErr)
 		}
 	}
 	if s.Budget > 0 {
-		return errors.Join(mirrorErr, s.budget(ctx, owner, labels))
+		return true, errors.Join(mirrorErr, s.budget(ctx, owner, labels))
 	}
-	return mirrorErr
+	return true, mirrorErr
 }
 
 // relieve, below the claim pause watermark, prunes and then removes idle volumes and
 // mirrors, least recently used first, until the disk reaches the resume watermark. Busy
 // volumes and mirrors in use stay.
 func (s *Sessions) relieve(ctx context.Context, owner string) error {
+	unlock, ok, err := s.lockGC()
+	if err != nil || !ok {
+		return err
+	}
+	defer unlock()
 	d, err := s.disk()
 	if err != nil || !pool.DiskLow(d) {
 		return err
@@ -309,7 +471,7 @@ func (s *Sessions) relieve(ctx context.Context, owner string) error {
 	mirrors, _, mirrorErr := s.mirrors(ctx)
 	err = errors.Join(err, mirrorErr)
 	for _, c := range order(idle, mirrors) {
-		if recovered() {
+		if recovered() || !s.allowed() {
 			break
 		}
 		err = errors.Join(err, s.reclaim(ctx, c, &r))
@@ -333,7 +495,11 @@ func (s *Sessions) budget(ctx context.Context, owner string, labels map[string]s
 		sizes[name] = record.Size
 	}
 	for _, v := range idle {
-		if _, current := s.record(v.name); current || !s.reserve(v) {
+		if !s.allowed() || ctx.Err() != nil {
+			break
+		}
+		s.reapStuck(ctx, v.name)
+		if _, current := s.record(v.name); current || !s.reserve(ctx, v) {
 			continue
 		}
 		u, ok, gcErr := s.gc(ctx, owner, v.name, false)
@@ -349,7 +515,7 @@ func (s *Sessions) budget(ctx context.Context, owner string, labels map[string]s
 	}
 	r := Reclaim{Trigger: "budget"}
 	for _, c := range order(idle, mirrors) {
-		if total <= s.Budget || ctx.Err() != nil {
+		if total <= s.Budget || ctx.Err() != nil || !s.allowed() {
 			break
 		}
 		removed, dropped := r.Removed, r.Mirrors
@@ -370,10 +536,11 @@ func (s *Sessions) budget(ctx context.Context, owner string, labels map[string]s
 func (s *Sessions) prune(ctx context.Context, owner string, idle []idleVolume, cutoff time.Time, enough func() bool, r *Reclaim) error {
 	var err error
 	for _, v := range idle {
-		if ctx.Err() != nil || !v.used.Before(cutoff) || enough() {
+		if ctx.Err() != nil || !s.allowed() || !v.used.Before(cutoff) || enough() {
 			break
 		}
-		if record, current := s.record(v.name); current && record.Pruned || !s.reserve(v) {
+		s.reapStuck(ctx, v.name)
+		if record, current := s.record(v.name); current && record.Pruned || !s.reserve(ctx, v) {
 			continue
 		}
 		u, ok, gcErr := s.gc(ctx, owner, v.name, true)
@@ -428,7 +595,7 @@ func (s *Sessions) reclaim(ctx context.Context, c reclaimable, r *Reclaim) error
 
 // evict removes one idle volume unless an attempt took it meanwhile.
 func (s *Sessions) evict(ctx context.Context, v idleVolume, r *Reclaim) error {
-	if ctx.Err() != nil || !s.reserve(v) {
+	if ctx.Err() != nil || !s.reserve(ctx, v) {
 		return nil
 	}
 	err := s.remove(ctx, v.name)
@@ -453,11 +620,14 @@ func (s *Sessions) remove(ctx context.Context, name string) error {
 // unless a cut helper container may still run.
 func (s *Sessions) gc(ctx context.Context, owner, name string, prune bool) (helperUsage, bool, error) {
 	mode, container := "du", name+"-gc"
+	if s.Shared {
+		container += "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
 	if prune {
 		mode = "prune"
 	}
 	var u helperUsage
-	out, err := commandWithin(ctx, gcTimeout, "run", "--rm", "--name", container, "--label", ownerLabel+"="+owner, "--pull=never", "--runtime=runc",
+	out, err := commandWithin(ctx, gcTimeout, "run", "--rm", "--name", container, "--label", ownerLabel+"="+s.containerOwner(owner), "--pull=never", "--runtime=runc",
 		"--network=none", "--read-only", "--user="+AttemptUser, "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
 		"--memory=64m", "--pids-limit=16", "--log-driver=none", "--mount=type=volume,source="+name+",target=/work,volume-nocopy",
 		"--entrypoint", "/sandbox-helper", s.Helper, mode, "/work")
@@ -466,6 +636,12 @@ func (s *Sessions) gc(ctx context.Context, owner, name string, prune bool) (help
 	}
 	if err != nil {
 		if _, rmErr := command(context.WithoutCancel(ctx), "rm", "-f", container); rmErr != nil {
+			s.mu.Lock()
+			if s.stuckGC == nil {
+				s.stuckGC = map[string]string{}
+			}
+			s.stuckGC[name] = container
+			s.mu.Unlock()
 			return u, false, errors.Join(err, rmErr)
 		}
 		s.unreserve(name)
@@ -528,22 +704,46 @@ func (s *Sessions) used(name string) (time.Time, error) {
 }
 
 // reserve marks an idle volume busy unless an attempt holds it or used it since listed.
-func (s *Sessions) reserve(v idleVolume) bool {
+func (s *Sessions) reserve(ctx context.Context, v idleVolume) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.busy == nil {
 		s.busy = map[string]bool{}
 	}
 	if info, err := os.Stat(filepath.Join(s.Dir, v.name)); s.busy[v.name] || err != nil || info.ModTime().After(v.used) {
+		s.mu.Unlock()
 		return false
 	}
 	s.busy[v.name] = true
+	s.mu.Unlock()
+	if !s.Shared {
+		return true
+	}
+	unlock := s.lockVolume(ctx, v.name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if unlock == nil {
+		delete(s.busy, v.name)
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(s.Dir, v.name)); err != nil || info.ModTime().After(v.used) {
+		unlock()
+		delete(s.busy, v.name)
+		return false
+	}
+	if s.locks == nil {
+		s.locks = map[string]func(){}
+	}
+	s.locks[v.name] = unlock
 	return true
 }
 
 // unreserve frees a volume without recording a use.
 func (s *Sessions) unreserve(name string) {
 	s.mu.Lock()
+	if unlock := s.locks[name]; unlock != nil {
+		unlock()
+		delete(s.locks, name)
+	}
 	delete(s.busy, name)
 	s.mu.Unlock()
 }
@@ -598,22 +798,19 @@ func sessionIssue(label string) (string, string, bool) {
 	return parts[0], parts[len(parts)-1], len(parts) == 3 && !strings.HasPrefix(parts[2], "chat:")
 }
 
-// plan reserves and returns the idle volumes to remove: past the TTL, of issues
-// closed Grace before checked and unused since, then the least recently used
-// beyond Max. Busy volumes stay.
-func (s *Sessions) plan(labels map[string]string, closed map[string]time.Time, checked time.Time) ([]string, error) {
-	type idle struct {
-		name string
-		used time.Time
-		gone bool
-	}
+type sessionCandidate struct {
+	name string
+	used time.Time
+	gone bool
+}
+
+// candidates returns idle volumes sorted least recently used first, marking those past
+// TTL or belonging to issues closed Grace before checked and unused since.
+func (s *Sessions) candidates(labels map[string]string, closed map[string]time.Time, checked time.Time) ([]sessionCandidate, error) {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.busy == nil {
-		s.busy = map[string]bool{}
-	}
-	candidates, kept := []idle{}, len(labels)
+	candidates := []sessionCandidate{}
 	for name, label := range labels {
 		if s.busy[name] {
 			continue
@@ -625,25 +822,10 @@ func (s *Sessions) plan(labels map[string]string, closed map[string]time.Time, c
 		workspace, issue, _ := sessionIssue(label)
 		updated, ok := closed[workspace+"/"+issue]
 		gone := now.Sub(used) > s.TTL || ok && checked.Sub(updated) > s.Grace && used.Before(checked)
-		if gone {
-			kept--
-		}
-		candidates = append(candidates, idle{name, used, gone})
+		candidates = append(candidates, sessionCandidate{name, used, gone})
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].used.Before(candidates[j].used) })
-	doomed := []string{}
-	for _, c := range candidates {
-		if !c.gone && kept > s.Max {
-			c.gone = true
-			kept--
-		}
-		if c.gone {
-			// Reserved while collecting, so no run starts on a volume being removed.
-			s.busy[c.name] = true
-			doomed = append(doomed, c.name)
-		}
-	}
-	return doomed, nil
+	return candidates, nil
 }
 
 // sessionVolume returns whether the labelled session volume existed, creating and

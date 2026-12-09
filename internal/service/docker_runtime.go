@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -29,6 +30,9 @@ func Run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 	backend := &docker.Backend{Image: c.Image, Owner: c.Daemon, Command: command}
 	if c.Handover != nil {
 		backend.Owner, backend.SessionOwner = handoverOwner(c.Daemon, c.Handover.Slot), c.Daemon
+		backend.TouchSession = func(vol string) error {
+			return docker.TouchSession(filepath.Join(c.Handover.Dir, "sessions"), vol)
+		}
 	}
 	return run(ctx, c, stateDir, tokenPath, out, dockerRuntime{backend})
 }
@@ -108,7 +112,7 @@ func (w *dockerWorkloads) configureMirrors(git *repo.Relay) (repo.Mirror, error)
 }
 
 func (w *dockerWorkloads) startMaintenance(ctx context.Context) {
-	if w.Sessions != nil && w.config.Handover == nil {
+	if w.Sessions != nil {
 		log := w.config.logger()
 		go w.Sessions.Sweep(ctx, w.config.Daemon, func(err error) { log.Warn("session sweep failed", "error", err.Error()) })
 	}

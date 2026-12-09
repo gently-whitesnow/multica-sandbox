@@ -238,7 +238,7 @@ func TestSweepExpiresMirrors(t *testing.T) {
 		return nil, errors.New("engine unavailable")
 	}
 	m.TTL = time.Minute
-	if err := m.expire(context.Background(), &Reclaim{}); err == nil {
+	if err := m.expire(context.Background(), &Reclaim{}, nil); err == nil {
 		t.Fatal("failure not reported")
 	}
 	if _, err := os.Stat(filepath.Join(m.Dir, volume, held)); err != nil || len(m.dropping) != 0 {

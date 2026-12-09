@@ -122,7 +122,12 @@ func (r *slotRecovery) peerRecovery(ctx context.Context, c Config, api *multica.
 		*r = slotRecovery{epoch: string(epoch)}
 	}
 	if !r.cleaned {
-		backend := docker.Backend{Owner: handoverOwner(c.Daemon, peer)}
+		backend := docker.Backend{
+			Owner: handoverOwner(c.Daemon, peer),
+			TouchSession: func(vol string) error {
+				return docker.TouchSession(filepath.Join(h.Dir, "sessions"), vol)
+			},
+		}
 		if err = backend.Reconcile(ctx); err != nil {
 			return false, err
 		}
@@ -154,8 +159,8 @@ func (c Config) checkHandover() error {
 	if !filepath.IsAbs(h.Dir) || filepath.Clean(h.Dir) != h.Dir || h.Dir == "/" || (h.Slot != "blue" && h.Slot != "green") {
 		return fmt.Errorf("handover needs a shared absolute directory and a blue or green slot")
 	}
-	if c.Kubernetes != nil || c.OpenCode == nil || c.OpenCode.Sessions == nil || c.OpenCode.Mirrors != nil {
-		return fmt.Errorf("experimental handover requires Docker/OpenCode with sessions and without mirrors")
+	if c.Kubernetes != nil || c.OpenCode == nil || c.OpenCode.Sessions == nil {
+		return fmt.Errorf("experimental handover requires Docker/OpenCode with sessions")
 	}
 	return nil
 }
@@ -180,7 +185,7 @@ func openHandover(ctx context.Context, h HandoverConfig, scope identity) (*hando
 		j.Close()
 		return nil, err
 	}
-	return &handoverState{journal: j, rolePath: filepath.Join(h.Dir, "role-"+h.Slot), turn: &claimTurn{path: filepath.Join(h.Dir, "claims.lock"), journal: j}}, nil
+	return &handoverState{journal: j, rolePath: filepath.Join(h.Dir, "role-"+h.Slot), turn: &claimTurn{path: filepath.Join(h.Dir, "claims.lock"), journal: j, wake: make(chan struct{}, 1)}}, nil
 }
 
 func waitScopeLock(ctx context.Context, path string) (func(), error) {
