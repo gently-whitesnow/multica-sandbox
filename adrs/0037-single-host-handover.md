@@ -14,20 +14,31 @@ Multica endpoints, and no new service. Other installations keep sequential drain
 
 - A host-local claim lock admits only one claimant for a daemon identity. The
   candidate starts without it. The predecessor pauses claims and releases it
-  only once all claim requests have settled and their receipts are persisted.
+  only once claim requests and any in-flight `Start` calls have settled. Use
+  a shared local bind mount for stable lock files; never unlink a live lock file.
 - Each slot owns a durable attempt journal, state, terminal outbox and relay
   addresses. Persist the task ID, runtime ID and dispatch timestamp **before**
-  `Start`. Report or durably queue terminal results before removing the journal
-  record. No prompts or credentials belong in the journal.
+  `Start`, and persist `started` after the server acknowledges it but before
+  launching any workload. A crash between those writes leaves an ambiguous
+  `claimed` record. Never use that record alone to fail a task by ID. Report or
+  durably queue terminal results before removing the journal record. No prompts
+  or credentials belong in the journal.
 - The successor does not call runtime-wide `recover-orphans` during handover.
-  On proof of predecessor death, take its slot lock, settle its outbox, then
-  confirm its remaining workloads are stopped before reporting any failure.
+  On proof of predecessor death, take its slot lock and settle its outbox,
+  including reports deferred by backoff. Quarantined or unresolved reports block
+  recovery. Confirm remaining workloads are stopped and skip tasks already
+  terminal on the server before reporting any failure. A deferred result cannot
+  authorize removing a journal entry until the outbox syncs its directory after
+  publishing that result.
   Keep claims serialized with recovery when an old task ID could be reclaimed.
   Never fail an unstarted or ambiguous dispatch by task ID: reclaim can reuse
   that ID and terminal callbacks do not carry a dispatch fence. Leave claims
   abandoned before `Start` to the server's stale-dispatch reclaim. If the owner,
   start state or shutdown cannot be established, stop the handover rather than
-  retry a possibly live task.
+  retry a possibly live task. If `Start` may have succeeded but its acknowledgement
+  never reached the journal, Multica could keep the task `running` under the
+  shared heartbeat. This requires operator reconciliation with claims stopped;
+  the initial handover cannot promise unattended recovery in that window.
 - Scope Docker cleanup by slot, not just daemon identity. Keep session names
   stable and require an exclusive session lock across processes, including
   cleanup; do not allow concurrent mutation of the same workspace volume.

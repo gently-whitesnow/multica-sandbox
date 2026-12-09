@@ -13,8 +13,7 @@ import (
 	"github.com/gently-whitesnow/multica-sandbox/internal/multica"
 )
 
-func TestUpstreamSingleHostHandoverContract(t *testing.T) {
-	blue, rt := fixture(t)
+func singleHostHandoverContract(t *testing.T, blue *multica.Client, rt multica.Runtime) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	green, err := multica.New(os.Getenv("MULTICA_TEST_URL"), token(t))
@@ -45,6 +44,11 @@ func TestUpstreamSingleHostHandoverContract(t *testing.T) {
 	if err != nil || same.ID != rt.ID {
 		t.Fatalf("runtime changed on handover: %q, %v", same.ID, err)
 	}
+	for _, slot := range []*multica.Client{blue, green} {
+		if err := slot.Heartbeat(ctx, rt.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	reclaimed := claim(green, lost.ID)
 	if reclaimed.DispatchedAt == lost.DispatchedAt || !multica.Conflict(blue.Start(ctx, lost)) {
 		t.Fatal("original dispatch was not fenced after reclaim")
@@ -71,14 +75,27 @@ func TestUpstreamSingleHostHandoverContract(t *testing.T) {
 	status(t, green, crashed.ID, "failed")
 	status(t, green, reclaimed.ID, "running")
 	retryID := sql(t, fmt.Sprintf("SELECT id FROM agent_task_queue WHERE parent_task_id='%s';", crashed.ID))
-	if retry := claim(green, retryID); retry.ParentTaskID != crashed.ID || retry.ID == crashed.ID {
+	retry := claim(green, retryID)
+	if retry.ParentTaskID != crashed.ID || retry.ID == crashed.ID {
 		t.Fatal("recovery did not make a new attempt")
+	}
+	if err := green.Start(ctx, retry); err != nil {
+		t.Fatal(err)
 	}
 
 	const followup = "20000000-0000-4000-8000-000000000084"
 	sql(t, fmt.Sprintf(`INSERT INTO agent_task_queue(id,agent_id,runtime_id,issue_id,status,max_attempts,originator_user_id,accountable_user_id)
  SELECT '%s',agent_id,runtime_id,issue_id,'queued',1,originator_user_id,accountable_user_id FROM agent_task_queue WHERE id='%s';`, followup, long.ID))
-	if next := claim(green, followup); next.PriorSessionID != session || next.PriorWorkDir != workdir {
+	next := claim(green, followup)
+	if next.PriorSessionID != session || next.PriorWorkDir != workdir {
 		t.Fatalf("follow-up did not receive session and workdir: %q %q", next.PriorSessionID, next.PriorWorkDir)
+	}
+	if err := green.Start(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []multica.Task{reclaimed, retry, next} {
+		if err := green.AgentComplete(ctx, task.ID, execution.Result{Output: "Fixture completed"}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

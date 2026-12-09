@@ -1,11 +1,15 @@
 package instance
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +22,20 @@ type Attempt struct {
 	DispatchedAt time.Time `json:"dispatched_at"`
 }
 
+type AttemptState string
+
+const (
+	Claimed        AttemptState = "claimed"
+	Started        AttemptState = "started"
+	journalVersion              = 1
+)
+
+type AttemptRecord struct {
+	Attempt
+	Version int          `json:"version"`
+	State   AttemptState `json:"state"`
+}
+
 func (a Attempt) valid() bool {
 	return canonicalID(a.TaskID) && canonicalID(a.RuntimeID) && !a.DispatchedAt.IsZero()
 }
@@ -27,49 +45,98 @@ func canonicalID(s string) bool {
 	return err == nil && id != uuid.Nil && s == id.String()
 }
 
-// Journal records ownership before Start. Its directory belongs to a single
-// slot and the caller must hold that slot's process lock, including on recovery.
-type Journal struct{ dir string }
+// Journal serializes access in-process and holds a filesystem lock until Close.
+// Recovery additionally requires proof that the slot's workloads have stopped.
+type Journal struct {
+	mu      sync.Mutex
+	dir     string
+	release func()
+}
 
-func OpenJournal(dir string) (Journal, error) {
-	if !filepath.IsAbs(dir) {
-		return Journal{}, errors.New("absolute attempt journal directory required")
+func OpenJournal(dir string) (*Journal, error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
+		return nil, errors.New("canonical absolute attempt journal directory required")
 	}
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-		return Journal{}, err
+		return nil, err
 	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		return Journal{}, err
+		return nil, err
 	}
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return Journal{}, errors.New("private attempt journal directory required")
+		return nil, errors.New("private attempt journal directory required")
 	}
 	if err := syncDirectory(filepath.Dir(dir)); err != nil {
-		return Journal{}, err
+		return nil, err
 	}
-	return Journal{dir: dir}, nil
+	release, err := Lock(filepath.Join(dir, ".lock"))
+	if err != nil {
+		return nil, err
+	}
+	return &Journal{dir: dir, release: release}, nil
+}
+
+func (j *Journal) Close() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.release != nil {
+		j.release()
+		j.release = nil
+	}
 }
 
 // Remember must succeed before sending Start. A different dispatch for the same
 // task may not replace an unresolved record.
-func (j Journal) Remember(a Attempt) error {
-	if !a.valid() {
-		return errors.New("invalid attempt journal record")
+func (j *Journal) Remember(a Attempt) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.check(a); err != nil {
+		return err
 	}
 	path := filepath.Join(j.dir, a.TaskID+".json")
 	if current, err := readAttempt(path); err == nil {
-		if !sameAttempt(current, a) {
+		if !sameAttempt(current.Attempt, a) {
 			return errors.New("unresolved dispatch in attempt journal")
 		}
 		return syncDirectory(j.dir)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return publishAttempt(j.dir, path, a)
+	return publishAttempt(j.dir, path, AttemptRecord{a, journalVersion, Claimed})
 }
 
-func publishAttempt(dir, path string, a Attempt) error {
+// MarkStarted must follow an acknowledged Start and precede workload launch.
+// A Claimed record alone is not evidence that recovery can fail a task by ID.
+func (j *Journal) MarkStarted(a Attempt) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.check(a); err != nil {
+		return err
+	}
+	path := filepath.Join(j.dir, a.TaskID+".json")
+	current, err := readAttempt(path)
+	if err != nil {
+		return err
+	}
+	if !sameAttempt(current.Attempt, a) {
+		return errors.New("attempt journal dispatch mismatch")
+	}
+	if current.State == Started {
+		return syncDirectory(j.dir)
+	}
+	current.State = Started
+	return publishAttempt(j.dir, path, current)
+}
+
+func (j *Journal) check(a Attempt) error {
+	if j.release == nil || !a.valid() {
+		return errors.New("closed journal or invalid attempt record")
+	}
+	return nil
+}
+
+func publishAttempt(dir, path string, a AttemptRecord) error {
 	f, err := os.CreateTemp(dir, ".attempt-")
 	if err != nil {
 		return err
@@ -90,15 +157,23 @@ func publishAttempt(dir, path string, a Attempt) error {
 
 // Pending fails closed on malformed committed records. Incomplete temporary
 // writes cannot precede Start and are ignored.
-func (j Journal) Pending() ([]Attempt, error) {
+func (j *Journal) Pending() ([]AttemptRecord, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.release == nil {
+		return nil, errors.New("closed attempt journal")
+	}
 	entries, err := os.ReadDir(j.dir)
 	if err != nil {
 		return nil, err
 	}
-	var pending []Attempt
+	var pending []AttemptRecord
 	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != ".json" {
+		if entry.Name() == ".lock" || strings.HasPrefix(entry.Name(), ".attempt-") && entry.Type().IsRegular() {
 			continue
+		}
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".json" {
+			return nil, fmt.Errorf("unexpected attempt journal entry %q", entry.Name())
 		}
 		a, err := readAttempt(filepath.Join(j.dir, entry.Name()))
 		if err != nil {
@@ -110,9 +185,11 @@ func (j Journal) Pending() ([]Attempt, error) {
 }
 
 // Forget removes only the recorded dispatch after its outcome has settled.
-func (j Journal) Forget(a Attempt) error {
-	if !a.valid() {
-		return errors.New("invalid attempt journal record")
+func (j *Journal) Forget(a Attempt) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.check(a); err != nil {
+		return err
 	}
 	path := filepath.Join(j.dir, a.TaskID+".json")
 	current, err := readAttempt(path)
@@ -122,7 +199,7 @@ func (j Journal) Forget(a Attempt) error {
 	if err != nil {
 		return err
 	}
-	if !sameAttempt(current, a) {
+	if !sameAttempt(current.Attempt, a) {
 		return errors.New("attempt journal dispatch mismatch")
 	}
 	if err := os.Remove(path); err != nil {
@@ -135,14 +212,24 @@ func sameAttempt(a, b Attempt) bool {
 	return a.TaskID == b.TaskID && a.RuntimeID == b.RuntimeID && a.DispatchedAt.Equal(b.DispatchedAt)
 }
 
-func readAttempt(path string) (Attempt, error) {
-	var a Attempt
+func readAttempt(path string) (AttemptRecord, error) {
+	var a AttemptRecord
+	info, err := os.Lstat(path)
+	if err != nil {
+		return a, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 4096 {
+		return a, fmt.Errorf("invalid attempt journal file %q", filepath.Base(path))
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return a, err
 	}
-	if err := json.Unmarshal(data, &a); err != nil || !a.valid() || a.TaskID+".json" != filepath.Base(path) {
-		return Attempt{}, fmt.Errorf("invalid attempt journal file %q", filepath.Base(path))
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&a) != nil || dec.Decode(new(any)) != io.EOF || !a.valid() || a.TaskID+".json" != filepath.Base(path) ||
+		a.Version != journalVersion || (a.State != Claimed && a.State != Started) {
+		return AttemptRecord{}, fmt.Errorf("invalid attempt journal file %q", filepath.Base(path))
 	}
 	return a, nil
 }
