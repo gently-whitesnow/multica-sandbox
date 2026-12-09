@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
+	"github.com/gently-whitesnow/multica-sandbox/internal/instance"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/multica"
 )
@@ -37,6 +38,7 @@ type Probe struct {
 	Finished func(Finish)
 	Started  func(multica.Task, time.Time)
 	Launch   func(context.Context, multica.Task) (execution.Run, error)
+	Journal  *instance.Journal
 }
 
 // Finish is a reported attempt: Failure is nil on completion; Started is zero when the
@@ -93,15 +95,8 @@ func (p *Probe) Run(ctx context.Context, runtime string) error {
 func (p *Probe) execute(ctx context.Context, t multica.Task, ticks <-chan time.Time, beat bool) (result error) {
 	p.observe("claimed", t.ID)
 	f := Finish{Task: t, Claimed: time.Now()}
-	if err := p.API.RenewPreparation(ctx, t); err != nil {
-		return err
-	}
-	if err := p.API.Start(ctx, t); err != nil {
-		if multica.Conflict(err) {
-			// Multica no longer dispatches this claim to us; nothing started.
-			p.observe("start-rejected", t.ID)
-			return nil
-		}
+	started, err := p.start(ctx, t)
+	if err != nil || !started {
 		return err
 	}
 	// Transcript messages are best-effort, as in the upstream daemon.
@@ -141,6 +136,11 @@ func (p *Probe) execute(ctx context.Context, t multica.Task, ticks <-chan time.T
 			}
 			active, err := p.reconcile(ctx, t.ID, stop, feed)
 			if err != nil || !active {
+				if err == nil && p.Journal != nil {
+					if err = stop(); err == nil {
+						err = p.forget(t)
+					}
+				}
 				return err
 			}
 		case err := <-done:
@@ -166,6 +166,9 @@ func (p *Probe) finish(ctx context.Context, f Finish, failure error, stop func()
 	}
 	active, err := p.reconcile(ctx, id, stop, nil)
 	if err != nil || !active {
+		if err == nil {
+			err = p.forget(f.Task)
+		}
 		return err
 	}
 	f.Failure, f.Result, f.Ended = failure, outcome(), time.Now()
@@ -177,6 +180,9 @@ func (p *Probe) finish(ctx context.Context, f Finish, failure error, stop func()
 	switch {
 	case err == nil:
 		p.observe("reported", id)
+		if err := p.forget(f.Task); err != nil {
+			return err
+		}
 	case errors.Is(err, multica.ErrDeferred):
 		p.observe("report-deferred", id)
 		f.Deferred, err = true, nil

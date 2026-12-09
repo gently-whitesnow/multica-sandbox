@@ -212,4 +212,5 @@ func TestUpstreamLifecycle(t *testing.T) {
 		t.Run("multica-relay-official-"+opencode.Supported[i], func(t *testing.T) { multicaRelayService(t, api, image, 15+i, false) })
 	}
 	t.Run("controller-service", func(t *testing.T) { containerService(t, api, rt) })
+	t.Run("single-host-handover", func(t *testing.T) { singleHostHandoverContract(t, api, rt) })
 }

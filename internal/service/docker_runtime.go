@@ -16,6 +16,9 @@ import (
 
 // Run starts the controller with the configured backend, defaulting to Docker.
 func Run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Writer) error {
+	if err := c.checkHandover(); err != nil {
+		return err
+	}
 	if c.Kubernetes != nil {
 		return runK8s(ctx, c, stateDir, tokenPath, out)
 	}
@@ -23,7 +26,11 @@ func Run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 	if c.OpenCode != nil {
 		command = []string{"/bin/sh"}
 	}
-	return run(ctx, c, stateDir, tokenPath, out, dockerRuntime{&docker.Backend{Image: c.Image, Owner: c.Daemon, Command: command}})
+	backend := &docker.Backend{Image: c.Image, Owner: c.Daemon, Command: command}
+	if c.Handover != nil {
+		backend.Owner, backend.SessionOwner = handoverOwner(c.Daemon, c.Handover.Slot), c.Daemon
+	}
+	return run(ctx, c, stateDir, tokenPath, out, dockerRuntime{backend})
 }
 
 type dockerRuntime struct{ *docker.Backend }
@@ -101,7 +108,7 @@ func (w *dockerWorkloads) configureMirrors(git *repo.Relay) (repo.Mirror, error)
 }
 
 func (w *dockerWorkloads) startMaintenance(ctx context.Context) {
-	if w.Sessions != nil {
+	if w.Sessions != nil && w.config.Handover == nil {
 		log := w.config.logger()
 		go w.Sessions.Sweep(ctx, w.config.Daemon, func(err error) { log.Warn("session sweep failed", "error", err.Error()) })
 	}

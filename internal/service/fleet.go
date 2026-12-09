@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/controller"
+	"github.com/gently-whitesnow/multica-sandbox/internal/instance"
 	"github.com/gently-whitesnow/multica-sandbox/internal/metrics"
 	"github.com/gently-whitesnow/multica-sandbox/internal/multica"
 )
@@ -39,6 +40,12 @@ type fleet struct {
 	metrics      *metrics.Metrics
 	known, ready map[string]string
 	served       map[string]bool
+	persistClaim func(multica.Task) error
+	claimTurn    *claimTurn
+	recoverSlots func(context.Context) (bool, error)
+	recoverOwn   func(context.Context) (bool, error)
+	recoveryWait string
+	rolePath     string
 	// active holds attempts by key; perRuntime counts them per workspace runtime.
 	active     map[string]running
 	perRuntime map[string]int
@@ -95,6 +102,20 @@ func serveFleet(ctx context.Context, c Config, dir string, api fleetAPI, p *cont
 	}
 	f := newFleetState(api, c.Daemon, dir, c.logger(), known)
 	f.metrics, f.control = c.metrics, c.Control
+	if p.Journal != nil {
+		f.persistClaim = p.PersistClaim
+	}
+	if c.handover != nil {
+		f.claimTurn = c.handover.turn
+		f.recoverSlots = c.handover.recoverSlots
+		f.recoverOwn = c.handover.recoverOwn
+		f.rolePath = c.handover.rolePath
+		f.draining, err = readSlotRole(f.rolePath, c.Handover.Standby)
+		if err != nil {
+			return err
+		}
+		f.metrics.Draining(f.draining)
+	}
 	if policy != nil {
 		if f.claimAdmission, err = policy(); err != nil {
 			return err
@@ -104,6 +125,9 @@ func serveFleet(ctx context.Context, c Config, dir string, api fleetAPI, p *cont
 }
 
 func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica.Task) error) (result error) {
+	if f.claimTurn != nil {
+		defer f.claimTurn.release()
+	}
 	defer func() {
 		if ctx.Err() != nil && result == ctx.Err() {
 			result = nil
@@ -121,6 +145,7 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 	}()
 	// Queued terminal reports go first, so recovery cannot rerun finished attempts.
 	f.replay(ctx)
+	f.recoverStartupSlot(ctx)
 	if err := f.tolerate("sync", f.sync(ctx)); err != nil {
 		return err
 	}
@@ -159,6 +184,11 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 				}
 			}
 		case cmd := <-f.control:
+			if f.rolePath != "" {
+				if err := writeSlotRole(f.rolePath, cmd != ControlResume); err != nil {
+					return err
+				}
+			}
 			switch cmd {
 			case ControlDrain:
 				f.setDraining(true)
@@ -189,6 +219,10 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 				return err
 			}
 		case <-poll.C:
+			f.recoverStartupSlot(ctx)
+			if err := f.releaseClaimTurn(); err != nil {
+				return err
+			}
 			if err := f.tolerate("claim", f.claim(ctx, execute)); err != nil {
 				return err
 			}
@@ -205,8 +239,21 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 // peers, until draining, pool admission or Multica stops it. Concurrency is each agent's
 // max_concurrent_tasks, which Multica enforces at claim; Multica keeps the queue.
 func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica.Task) error) error {
-	if f.draining || f.retiring || f.stopping != nil {
+	if f.draining || f.retiring || f.stopping != nil || f.recoverOwn != nil {
 		return nil
+	}
+	if f.claimTurn != nil {
+		ok, err := f.claimTurn.acquire()
+		if err != nil || !ok {
+			return err
+		}
+		if f.recoverSlots != nil {
+			ok, err := f.recoverSlots(ctx)
+			f.setRecoveryWait(ok, err)
+			if err != nil || !ok {
+				return nil
+			}
+		}
 	}
 	if f.autoAdmission != nil {
 		f.autoAdmission.Observe(len(f.active), f.clock())
@@ -239,6 +286,11 @@ func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica
 		if _, duplicate := f.active[key]; duplicate {
 			return fmt.Errorf("claimed an attempt that is already active")
 		}
+		if f.persistClaim != nil {
+			if err := f.persistClaim(task); err != nil {
+				return fmt.Errorf("persist dispatch before execution: %w", err)
+			}
+		}
 		runCtx, cancel := context.WithCancel(ctx)
 		f.active[key] = running{task.RuntimeID, cancel}
 		f.perRuntime[task.RuntimeID]++
@@ -250,6 +302,91 @@ func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica
 		go func() { f.done <- completion{key, task.RuntimeID, execute(runCtx, task)} }()
 	}
 	return nil
+}
+
+// Reconcile already stopped this slot's old workloads. Settle them before our
+// first claim, even when the persisted role never allows this slot to claim.
+func (f *fleet) recoverStartupSlot(ctx context.Context) {
+	if f.recoverOwn == nil {
+		return
+	}
+	ok, err := f.recoverOwn(ctx)
+	f.setRecoveryWait(ok, err)
+	if ok && err == nil {
+		f.recoverOwn = nil
+	}
+}
+
+func (f *fleet) releaseClaimTurn() error {
+	if f.claimTurn == nil || (!f.draining && !f.retiring && f.stopping == nil) {
+		return nil
+	}
+	return f.claimTurn.releaseWhenSettled()
+}
+
+func (f *fleet) setRecoveryWait(ok bool, err error) {
+	if ok && err == nil {
+		if f.recoveryWait != "" {
+			f.metrics.Paused(false, "")
+			f.log.Info("handover recovery complete")
+			f.recoveryWait = ""
+		}
+		return
+	}
+	reason := "waiting for recovery"
+	if err != nil {
+		reason = err.Error()
+	}
+	f.metrics.Paused(true, "handover_recovery")
+	if f.recoveryWait != reason {
+		f.log.Warn("claims held for handover recovery", "reason", reason)
+		f.recoveryWait = reason
+	}
+}
+
+type claimTurn struct {
+	path    string
+	journal *instance.Journal
+	unlock  func()
+}
+
+func (c *claimTurn) acquire() (bool, error) {
+	if c.unlock != nil {
+		return true, nil
+	}
+	unlock, err := instance.Lock(c.path)
+	if errors.Is(err, instance.ErrInUse) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	c.unlock = unlock
+	return true, nil
+}
+
+func (c *claimTurn) releaseWhenSettled() error {
+	if c.unlock == nil {
+		return nil
+	}
+	records, err := c.journal.Pending()
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if record.State != instance.Started {
+			return nil
+		}
+	}
+	c.release()
+	return nil
+}
+
+func (c *claimTurn) release() {
+	if c.unlock != nil {
+		c.unlock()
+		c.unlock = nil
+	}
 }
 
 // setDraining holds or releases claims for a controller deploy; Multica keeps the queue.
@@ -311,6 +448,12 @@ func (f *fleet) checkRetire() (bool, error) {
 			return true, err
 		}
 	}
+	if f.claimTurn != nil {
+		records, err := f.claimTurn.journal.Pending()
+		if err != nil || len(records) != 0 {
+			return true, errors.Join(err, fmt.Errorf("retirement left %d unresolved journal records", len(records)))
+		}
+	}
 	f.log.Info("controller retired")
 	return true, f.stopping
 }
@@ -367,7 +510,8 @@ func (f *fleet) completed(done completion) error {
 		return nil
 	}
 	var cleanup *controller.CleanupError
-	if errors.As(done.err, &cleanup) {
+	var uncertain *controller.UncertainStartError
+	if errors.As(done.err, &cleanup) || errors.As(done.err, &uncertain) {
 		return done.err
 	}
 	if f.tolerate("attempt", done.err, "runtime", done.runtime) == nil {

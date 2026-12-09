@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/execution"
+	"github.com/gently-whitesnow/multica-sandbox/internal/instance"
 	"github.com/gently-whitesnow/multica-sandbox/internal/pool"
 )
 
@@ -40,6 +41,7 @@ var pressureEvery = time.Minute
 // idle volumes after Grace, as upstream GC drops their workdirs.
 type Sessions struct {
 	Dir        string
+	Shared     bool
 	TTL, Grace time.Duration
 	Interval   time.Duration
 	Max        int
@@ -60,6 +62,7 @@ type Sessions struct {
 	Reclaimed func(Reclaim)
 	mu        sync.Mutex
 	busy      map[string]bool
+	locks     map[string]func()
 }
 
 // Reclaim summarizes one collection. Trigger is lifetime (TTL, closed issue, Max), age
@@ -91,20 +94,11 @@ func sessionName(owner string, w execution.Workdir) (string, string) {
 
 // acquire marks a volume busy, waiting up to sessionBusyWait for its current holder.
 func (s *Sessions) acquire(ctx context.Context, name string) bool {
-	deadline := time.Now().Add(sessionBusyWait)
+	ctx, cancel := context.WithTimeout(ctx, sessionBusyWait)
+	defer cancel()
 	for {
-		s.mu.Lock()
-		if s.busy == nil {
-			s.busy = map[string]bool{}
-		}
-		if !s.busy[name] {
-			s.busy[name] = true
-			s.mu.Unlock()
+		if s.tryAcquire(ctx, name) {
 			return true
-		}
-		s.mu.Unlock()
-		if time.Now().After(deadline) {
-			return false
 		}
 		select {
 		case <-ctx.Done():
@@ -114,10 +108,57 @@ func (s *Sessions) acquire(ctx context.Context, name string) bool {
 	}
 }
 
+func (s *Sessions) tryAcquire(ctx context.Context, name string) bool {
+	s.mu.Lock()
+	if s.busy[name] || ctx.Err() != nil {
+		s.mu.Unlock()
+		return false
+	}
+	if s.busy == nil {
+		s.busy = map[string]bool{}
+	}
+	s.busy[name] = true
+	s.mu.Unlock()
+	if !s.Shared {
+		return true
+	}
+	unlock := s.lockVolume(ctx, name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if unlock == nil {
+		delete(s.busy, name)
+		return false
+	}
+	if s.locks == nil {
+		s.locks = map[string]func(){}
+	}
+	s.locks[name] = unlock
+	return true
+}
+
+// A dead controller releases its flock before Docker
+// necessarily removes its containers. Treat any remaining mount as busy.
+func (s *Sessions) lockVolume(ctx context.Context, name string) func() {
+	unlock, err := instance.Lock(filepath.Join(s.Dir, name+".lock"))
+	if err != nil {
+		return nil
+	}
+	data, err := command(ctx, "ps", "-aq", "--filter", "volume="+name)
+	if err != nil || len(strings.Fields(string(data))) != 0 {
+		unlock()
+		return nil
+	}
+	return unlock
+}
+
 // release records the last use and frees the volume for the next run.
 func (s *Sessions) release(name string) error {
 	err := s.touch(name)
 	s.mu.Lock()
+	if unlock := s.locks[name]; unlock != nil {
+		unlock()
+		delete(s.locks, name)
+	}
 	delete(s.busy, name)
 	s.mu.Unlock()
 	return err
@@ -135,6 +176,9 @@ func (s *Sessions) touch(name string) error {
 // Collect removes idle session volumes of owner past the TTL, then the least
 // recently used beyond Max. Volumes without a record count as used now.
 func (s *Sessions) Collect(ctx context.Context, owner string) error {
+	if s.Shared {
+		return nil
+	}
 	return s.collect(ctx, owner, false)
 }
 
@@ -610,12 +654,12 @@ func (b *Projected) sessionVolume(ctx context.Context, name, label string) (bool
 		return false, err
 	}
 	if !slices.Contains(strings.Fields(string(data)), name) {
-		return false, b.workdir(ctx, name, "--label", sessionLabel+"="+label)
+		return false, b.ownedWorkdir(ctx, b.sessionOwner(), name, "--label", sessionLabel+"="+label)
 	}
 	data, err = command(ctx, "volume", "inspect", name)
 	var volumes []struct{ Labels map[string]string }
 	if err != nil || json.Unmarshal(data, &volumes) != nil || len(volumes) != 1 ||
-		volumes[0].Labels[ownerLabel] != b.Owner || volumes[0].Labels[sessionLabel] != label {
+		volumes[0].Labels[ownerLabel] != b.sessionOwner() || volumes[0].Labels[sessionLabel] != label {
 		return false, errors.Join(err, fmt.Errorf("session volume %s is not bound to this conversation", name))
 	}
 	return true, nil

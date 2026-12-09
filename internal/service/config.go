@@ -41,6 +41,14 @@ type Config struct {
 	Control       <-chan ControlSignal `json:"-"`
 	log           *slog.Logger
 	metrics       *metrics.Metrics
+	Handover      *HandoverConfig `json:"handover,omitempty"`
+	handover      *handoverState
+}
+
+type HandoverConfig struct {
+	Dir     string `json:"dir"`
+	Slot    string `json:"slot"`
+	Standby bool   `json:"standby,omitempty"`
 }
 
 func newLogger(out io.Writer, debug bool) *slog.Logger {

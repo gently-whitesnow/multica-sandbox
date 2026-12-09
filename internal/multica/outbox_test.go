@@ -105,6 +105,23 @@ func TestQueuedReportSurvivesOutageAndReplays(t *testing.T) {
 	}
 }
 
+func TestHandoverReplayBypassesBackoffAndAcknowledgesMissingTask(t *testing.T) {
+	s := &terminalServer{status: []int{503, 404}}
+	c, dir := outboxClient(t, s)
+	c.outbox.now = func() time.Time { return time.Unix(100, 0) }
+	ack := ""
+	c.OnTerminalReplay(func(id string) error { ack = id; return nil })
+	if err := c.Deliver(t.Context(), Terminal{Task: testID}); !errors.Is(err, ErrDeferred) {
+		t.Fatalf("expected deferred report: %v", err)
+	}
+	if n, err := c.Replay(t.Context()); n != 0 || err != nil {
+		t.Fatalf("normal replay ignored backoff: %d %v", n, err)
+	}
+	if n, err := c.ReplayNow(t.Context()); n != 1 || err != nil || ack != testID || queued(t, dir) != 0 {
+		t.Fatalf("handover replay = %d, %v; ack = %q", n, err, ack)
+	}
+}
+
 func TestQueuedReportDefersAfterOneAttemptAndReplaysWithBackoff(t *testing.T) {
 	sleep := retrySleep
 	retrySleep = func(context.Context, time.Duration) error {

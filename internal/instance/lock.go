@@ -3,10 +3,13 @@
 package instance
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
 )
+
+var ErrInUse = errors.New("controller identity already in use")
 
 // Lock requires all processes for one daemon identity to share a trusted lock path.
 func Lock(path string) (func(), error) {
@@ -16,7 +19,10 @@ func Lock(path string) (func(), error) {
 	}
 	if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
-		return nil, fmt.Errorf("controller identity already in use or lock unavailable")
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, ErrInUse
+		}
+		return nil, fmt.Errorf("lock controller identity: %w", err)
 	}
 	return func() { file.Close() }, nil
 }
