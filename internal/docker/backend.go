@@ -27,6 +27,15 @@ type Backend struct {
 	Command []string
 	// Runtime is runc (empty) or Sysbox, which runs a nested engine (ADR 0019).
 	Runtime string
+	// SessionOwner keeps retained workdirs stable when transient resources use a slot-specific Owner.
+	SessionOwner string
+}
+
+func (b *Backend) sessionOwner() string {
+	if b.SessionOwner != "" {
+		return b.SessionOwner
+	}
+	return b.Owner
 }
 
 // Sysbox is the OCI runtime that gives attempts their own user namespace and Docker engine.
@@ -59,7 +68,7 @@ type imageConfig struct {
 }
 
 func (b *Backend) configured() error {
-	if !imagePattern.MatchString(b.Image) || !ownerPattern.MatchString(b.Owner) || len(b.Command) == 0 || !strings.HasPrefix(b.Command[0], "/") {
+	if !imagePattern.MatchString(b.Image) || !ownerPattern.MatchString(b.Owner) || !ownerPattern.MatchString(b.sessionOwner()) || len(b.Command) == 0 || !strings.HasPrefix(b.Command[0], "/") {
 		return fmt.Errorf("digest-pinned image, stable daemon UUID and absolute executable required")
 	}
 	return nil

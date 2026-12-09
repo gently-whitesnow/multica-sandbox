@@ -64,10 +64,33 @@ func run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 	if err != nil {
 		return err
 	}
-	if err = bindState(stateDir, identity{strings.TrimRight(c.Server, "/"), c.Daemon, scopeID}); err != nil {
+	scope := identity{strings.TrimRight(c.Server, "/"), c.Daemon, scopeID}
+	if c.Handover != nil {
+		c.handover, err = openHandover(*c.Handover, scope)
+		if err != nil {
+			return err
+		}
+		defer c.handover.journal.Close()
+	}
+	if err = bindState(stateDir, scope); err != nil {
 		return err
 	}
-	if err = api.UseOutbox(filepath.Join(stateDir, "terminal-reports")); err != nil {
+	outbox := filepath.Join(stateDir, "terminal-reports")
+	if c.Handover != nil {
+		outbox = handoverOutbox(*c.Handover, c.Handover.Slot)
+		ownSettled := false
+		c.handover.recoverSlots = func(ctx context.Context) (bool, error) {
+			if !ownSettled {
+				ok, err := settleHandover(ctx, api, c.handover.journal)
+				if err != nil || !ok {
+					return false, err
+				}
+				ownSettled = true
+			}
+			return peerRecovery(ctx, c, api)
+		}
+	}
+	if err = api.UseOutbox(outbox); err != nil {
 		return err
 	}
 	duration, err := time.ParseDuration(c.Timeout)
@@ -75,6 +98,9 @@ func run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 		return fmt.Errorf("positive timeout required")
 	}
 	p := controller.Probe{API: api, Backend: runtime.probeBackend(), Duration: duration, Interval: time.Second, Observe: c.attemptEvent, Finished: c.finished, Started: c.started}
+	if c.handover != nil {
+		p.Journal = c.handover.journal
+	}
 	// Reconcile before validation so a missing image cannot strand old executions.
 	if err = runtime.Reconcile(ctx); err != nil {
 		return err

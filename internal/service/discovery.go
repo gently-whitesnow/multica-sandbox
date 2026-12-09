@@ -51,7 +51,10 @@ func (f *fleet) sync(ctx context.Context) error {
 			return err
 		}
 		// A transient recovery failure leaves the workspace unready until the next sync.
-		recovered, err := f.api.Recover(ctx, rt.ID)
+		var recovered multica.Recovery
+		if f.claimTurn == nil {
+			recovered, err = f.api.Recover(ctx, rt.ID)
+		}
 		if inaccessible(err) || multica.Transient(err) {
 			continue
 		}

@@ -131,7 +131,7 @@ func (b *Projected) Start(ctx context.Context, attempt string, w execution.Workd
 	if err != nil {
 		return nil, err
 	}
-	projection := &projectedRun{run: r, network: isolated, peers: b.Peers, owner: b.Owner, pool: b.Pool, poolMax: b.poolMax}
+	projection := &projectedRun{run: r, network: isolated, peers: b.Peers, owner: b.sessionOwner(), pool: b.Pool, poolMax: b.poolMax}
 	cleanup := func() error {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -303,7 +303,7 @@ func (b *Projected) waitEngine(ctx context.Context, name string) error {
 // sessionBusyWait, and a per-attempt volume otherwise.
 func (b *Projected) attachWorkdir(ctx context.Context, p *projectedRun, w execution.Workdir) error {
 	if b.Sessions != nil && w.Conversation() != "" {
-		name, label := sessionName(b.Owner, w)
+		name, label := sessionName(b.sessionOwner(), w)
 		if b.Sessions.acquire(ctx, name) {
 			p.volume, p.sessions = name, b.Sessions
 			var err error
@@ -318,7 +318,11 @@ func (b *Projected) attachWorkdir(ctx context.Context, p *projectedRun, w execut
 // workdir creates an owned volume and hands its root to the attempt user from the
 // helper image: no network, a read-only rootfs and only CAP_CHOWN.
 func (b *Projected) workdir(ctx context.Context, volume string, labels ...string) error {
-	if _, err := command(ctx, append(append([]string{"volume", "create", "--label", ownerLabel + "=" + b.Owner}, labels...), volume)...); err != nil {
+	return b.ownedWorkdir(ctx, b.Owner, volume, labels...)
+}
+
+func (b *Projected) ownedWorkdir(ctx context.Context, owner, volume string, labels ...string) error {
+	if _, err := command(ctx, append(append([]string{"volume", "create", "--label", ownerLabel + "=" + owner}, labels...), volume)...); err != nil {
 		return err
 	}
 	_, err := command(ctx, "run", "--rm", "--name", volume+"-init", "--label", ownerLabel+"="+b.Owner, "--pull=never", "--runtime=runc",
@@ -436,7 +440,9 @@ func (r *projectedRun) Remove(ctx context.Context) error {
 	switch {
 	case r.sessions != nil:
 		// The container is gone, so the next run of this conversation may write.
-		err = errors.Join(err, r.sessions.release(r.volume), r.sessions.Collect(ctx, r.owner))
+		if err == nil {
+			err = errors.Join(r.sessions.release(r.volume), r.sessions.Collect(ctx, r.owner))
+		}
 	case r.volume != "":
 		// A failed volume init leaves no container; the volume is still removed.
 		_, volumeErr := command(ctx, "volume", "rm", "-f", r.volume)

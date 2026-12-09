@@ -39,6 +39,9 @@ func TestAttemptJournalSurvivesReopen(t *testing.T) {
 	if j.Remember(newDispatch) == nil || j.Forget(newDispatch) == nil || j.MarkStarted(newDispatch) == nil {
 		t.Fatal("mismatched dispatch modified ownership")
 	}
+	if err := j.MarkStarting(a); err != nil {
+		t.Fatal(err)
+	}
 	if err := j.MarkStarted(a); err != nil {
 		t.Fatal(err)
 	}

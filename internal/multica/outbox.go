@@ -268,7 +268,14 @@ func (o *Outbox) save(record pending) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), o.path(record.Terminal.Task))
+	if err := os.Rename(f.Name(), o.path(record.Terminal.Task)); err != nil {
+		return err
+	}
+	dir, err := os.Open(o.dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func (o *Outbox) remove(task string) error {

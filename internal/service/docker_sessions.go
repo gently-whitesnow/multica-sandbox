@@ -49,6 +49,10 @@ func configureSessions(ctx context.Context, c Config, stateDir string, api issue
 	if p := c.OpenCode.Pool; p != nil && p.DiskPath != "" {
 		workloads.Sessions.Disk = func() (pool.Disk, error) { return pool.ReadDisk(p.DiskPath) }
 	}
+	if c.Handover != nil {
+		workloads.Sessions.Dir = filepath.Join(c.Handover.Dir, "sessions")
+		workloads.Sessions.Shared = true
+	}
 	if err := os.MkdirAll(workloads.Sessions.Dir, 0700); err != nil {
 		return err
 	}

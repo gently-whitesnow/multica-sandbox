@@ -26,6 +26,7 @@ type AttemptState string
 
 const (
 	Claimed        AttemptState = "claimed"
+	Starting       AttemptState = "starting"
 	Started        AttemptState = "started"
 	journalVersion              = 1
 )
@@ -106,9 +107,15 @@ func (j *Journal) Remember(a Attempt) error {
 	return publishAttempt(j.dir, path, AttemptRecord{a, journalVersion, Claimed})
 }
 
+// MarkStarting records that Start may reach the server even without a response.
+func (j *Journal) MarkStarting(a Attempt) error { return j.advance(a, Claimed, Starting) }
+
 // MarkStarted must follow an acknowledged Start and precede workload launch.
-// A Claimed record alone is not evidence that recovery can fail a task by ID.
 func (j *Journal) MarkStarted(a Attempt) error {
+	return j.advance(a, Starting, Started)
+}
+
+func (j *Journal) advance(a Attempt, from, to AttemptState) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if err := j.check(a); err != nil {
@@ -122,10 +129,13 @@ func (j *Journal) MarkStarted(a Attempt) error {
 	if !sameAttempt(current.Attempt, a) {
 		return errors.New("attempt journal dispatch mismatch")
 	}
-	if current.State == Started {
+	if current.State == to {
 		return syncDirectory(j.dir)
 	}
-	current.State = Started
+	if current.State != from {
+		return errors.New("invalid attempt journal transition")
+	}
+	current.State = to
 	return publishAttempt(j.dir, path, current)
 }
 
@@ -228,7 +238,7 @@ func readAttempt(path string) (AttemptRecord, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if dec.Decode(&a) != nil || dec.Decode(new(any)) != io.EOF || !a.valid() || a.TaskID+".json" != filepath.Base(path) ||
-		a.Version != journalVersion || (a.State != Claimed && a.State != Started) {
+		a.Version != journalVersion || (a.State != Claimed && a.State != Starting && a.State != Started) {
 		return AttemptRecord{}, fmt.Errorf("invalid attempt journal file %q", filepath.Base(path))
 	}
 	return a, nil
