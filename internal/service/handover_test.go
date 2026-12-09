@@ -173,3 +173,30 @@ func TestHandoverSlotKeepsActivationOnRestart(t *testing.T) {
 		t.Fatalf("restarted active slot: %v, %v", standby, err)
 	}
 }
+
+func TestStandbyRecoversItsOwnAttemptsWithoutClaimLock(t *testing.T) {
+	api := &fleetFake{}
+	f := newFleet(t, api)
+	f.draining = true
+	path := filepath.Join(t.TempDir(), "claims.lock")
+	peer := claimTurn{path: path}
+	if ok, err := peer.acquire(); !ok || err != nil {
+		t.Fatalf("peer claim lock: %v, %v", ok, err)
+	}
+	t.Cleanup(peer.release)
+	f.claimTurn = &claimTurn{path: path}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var recovered bool
+	f.recoverOwn = func(context.Context) (bool, error) {
+		recovered = true
+		cancel()
+		return true, nil
+	}
+	if err := f.serve(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !recovered || api.claims != 0 || f.recoverOwn != nil || f.claimTurn.unlock != nil {
+		t.Fatal("standby did not settle its own journal independently of claims")
+	}
+}

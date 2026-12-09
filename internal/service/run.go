@@ -81,23 +81,18 @@ func run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 	outbox := filepath.Join(stateDir, "terminal-reports")
 	if c.Handover != nil {
 		outbox = handoverOutbox(*c.Handover, c.Handover.Slot)
-		ownSettled := false
 		ownReplayed := false
 		var peer slotRecovery
-		c.handover.recoverSlots = func(ctx context.Context) (bool, error) {
-			if !ownSettled {
-				if !ownReplayed {
-					ownReplayed = true
-					if _, err := api.ReplayNow(ctx); err != nil {
-						return false, err
-					}
-				}
-				ok, err := settleHandover(ctx, api, c.handover.journal)
-				if err != nil || !ok {
+		c.handover.recoverOwn = func(ctx context.Context) (bool, error) {
+			if !ownReplayed {
+				ownReplayed = true
+				if _, err := api.ReplayNow(ctx); err != nil {
 					return false, err
 				}
-				ownSettled = true
 			}
+			return settleHandover(ctx, api, c.handover.journal)
+		}
+		c.handover.recoverSlots = func(ctx context.Context) (bool, error) {
 			return peer.peerRecovery(ctx, c, api)
 		}
 	}

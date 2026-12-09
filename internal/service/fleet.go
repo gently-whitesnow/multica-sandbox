@@ -43,6 +43,7 @@ type fleet struct {
 	persistClaim func(multica.Task) error
 	claimTurn    *claimTurn
 	recoverSlots func(context.Context) (bool, error)
+	recoverOwn   func(context.Context) (bool, error)
 	recoveryWait string
 	rolePath     string
 	// active holds attempts by key; perRuntime counts them per workspace runtime.
@@ -107,6 +108,7 @@ func serveFleet(ctx context.Context, c Config, dir string, api fleetAPI, p *cont
 	if c.handover != nil {
 		f.claimTurn = c.handover.turn
 		f.recoverSlots = c.handover.recoverSlots
+		f.recoverOwn = c.handover.recoverOwn
 		f.rolePath = c.handover.rolePath
 		f.draining, err = readSlotRole(f.rolePath, c.Handover.Standby)
 		if err != nil {
@@ -143,6 +145,7 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 	}()
 	// Queued terminal reports go first, so recovery cannot rerun finished attempts.
 	f.replay(ctx)
+	f.recoverStartupSlot(ctx)
 	if err := f.tolerate("sync", f.sync(ctx)); err != nil {
 		return err
 	}
@@ -216,6 +219,7 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 				return err
 			}
 		case <-poll.C:
+			f.recoverStartupSlot(ctx)
 			if err := f.releaseClaimTurn(); err != nil {
 				return err
 			}
@@ -235,7 +239,7 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 // peers, until draining, pool admission or Multica stops it. Concurrency is each agent's
 // max_concurrent_tasks, which Multica enforces at claim; Multica keeps the queue.
 func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica.Task) error) error {
-	if f.draining || f.retiring || f.stopping != nil {
+	if f.draining || f.retiring || f.stopping != nil || f.recoverOwn != nil {
 		return nil
 	}
 	if f.claimTurn != nil {
@@ -298,6 +302,19 @@ func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica
 		go func() { f.done <- completion{key, task.RuntimeID, execute(runCtx, task)} }()
 	}
 	return nil
+}
+
+// Reconcile already stopped this slot's old workloads. Settle them before our
+// first claim, even when the persisted role never allows this slot to claim.
+func (f *fleet) recoverStartupSlot(ctx context.Context) {
+	if f.recoverOwn == nil {
+		return
+	}
+	ok, err := f.recoverOwn(ctx)
+	f.setRecoveryWait(ok, err)
+	if ok && err == nil {
+		f.recoverOwn = nil
+	}
 }
 
 func (f *fleet) releaseClaimTurn() error {

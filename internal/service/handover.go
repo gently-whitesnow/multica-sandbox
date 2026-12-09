@@ -20,6 +20,7 @@ type handoverState struct {
 	journal      *instance.Journal
 	turn         *claimTurn
 	recoverSlots func(context.Context) (bool, error)
+	recoverOwn   func(context.Context) (bool, error)
 	rolePath     string
 }
 
