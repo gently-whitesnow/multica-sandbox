@@ -310,6 +310,9 @@ func (b *Projected) attachWorkdir(ctx context.Context, p *projectedRun, w execut
 			p.reused, err = b.sessionVolume(ctx, name, label)
 			return err
 		}
+		if b.Sessions.Shared {
+			return errors.New("shared session volume is still in use")
+		}
 	}
 	p.volume = p.name + "-work"
 	return b.workdir(ctx, p.volume)

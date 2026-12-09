@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -103,16 +104,19 @@ func TestFleetHandoverKeepsPredecessorRunning(t *testing.T) {
 }
 
 type handoverFixture struct {
-	status string
-	queued int
-	failed int
+	status    string
+	statusErr error
+	queued    int
+	failed    int
 }
 
 func (*handoverFixture) Replay(context.Context) (int, error) { return 0, nil }
 func (a *handoverFixture) Pending() (multica.OutboxState, error) {
 	return multica.OutboxState{Queued: a.queued}, nil
 }
-func (a *handoverFixture) Status(context.Context, string) (string, error) { return a.status, nil }
+func (a *handoverFixture) Status(context.Context, string) (string, error) {
+	return a.status, a.statusErr
+}
 func (a *handoverFixture) AgentFail(context.Context, string, string, string, execution.Result) error {
 	a.failed++
 	return nil
@@ -135,7 +139,7 @@ func TestHandoverRecoveryFailsOnlyConfirmedExecution(t *testing.T) {
 	wantRecovery := func(wantOK bool, wantFailed int) {
 		t.Helper()
 		ok, err := settleHandover(t.Context(), api, j)
-		if err != nil || ok != wantOK || api.failed != wantFailed {
+		if (wantOK && err != nil || !wantOK && !errors.Is(err, errHandoverBlocked)) || ok != wantOK || api.failed != wantFailed {
 			t.Fatalf("recovery = %v, %v; failed=%d", ok, err, api.failed)
 		}
 	}
@@ -148,4 +152,24 @@ func TestHandoverRecoveryFailsOnlyConfirmedExecution(t *testing.T) {
 	api.queued = 0
 	wantRecovery(true, 1)
 	wantRecovery(true, 1)
+}
+
+func TestHandoverRecoveryDiscardsMissingTask(t *testing.T) {
+	api := &handoverFixture{statusErr: &multica.HTTPError{Status: 404}}
+	if ok, err := settleHandoverAttempt(t.Context(), api, instance.AttemptRecord{Attempt: handoverAttempt(), State: instance.Started}); !ok || err != nil || api.failed != 0 {
+		t.Fatalf("missing task recovery = %v, %v; fail calls = %d", ok, err, api.failed)
+	}
+}
+
+func TestHandoverSlotKeepsActivationOnRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "role-green")
+	if standby, err := readSlotRole(path, true); !standby || err != nil {
+		t.Fatalf("initial standby: %v, %v", standby, err)
+	}
+	if err := writeSlotRole(path, false); err != nil {
+		t.Fatal(err)
+	}
+	if standby, err := readSlotRole(path, true); standby || err != nil {
+		t.Fatalf("restarted active slot: %v, %v", standby, err)
+	}
 }

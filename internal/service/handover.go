@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	guuid "github.com/google/uuid"
 
@@ -19,7 +20,15 @@ type handoverState struct {
 	journal      *instance.Journal
 	turn         *claimTurn
 	recoverSlots func(context.Context) (bool, error)
+	rolePath     string
 }
+
+type slotRecovery struct {
+	epoch             string
+	cleaned, replayed bool
+}
+
+var errHandoverBlocked = errors.New("handover recovery is waiting")
 
 func handoverOutbox(h HandoverConfig, slot string) string {
 	return filepath.Join(h.Dir, "reports-"+slot)
@@ -37,8 +46,11 @@ func settleHandover(ctx context.Context, api handoverAPI, journal *instance.Jour
 		return false, err
 	}
 	reports, err := api.Pending()
-	if err != nil || reports.Queued != 0 || reports.Quarantined != 0 {
+	if err != nil {
 		return false, err
+	}
+	if reports.Queued != 0 || reports.Quarantined != 0 {
+		return false, fmt.Errorf("%w: terminal reports queued=%d quarantined=%d", errHandoverBlocked, reports.Queued, reports.Quarantined)
 	}
 	records, err := journal.Pending()
 	if err != nil {
@@ -61,6 +73,9 @@ func settleHandoverAttempt(ctx context.Context, api handoverAPI, record instance
 		return true, nil // No Start was sent. Let Multica reclaim the dispatch.
 	}
 	status, err := api.Status(ctx, record.TaskID)
+	if multica.Missing(err) {
+		return true, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -69,21 +84,21 @@ func settleHandoverAttempt(ctx context.Context, api handoverAPI, record instance
 		return true, nil
 	case "running":
 		if record.State != instance.Started {
-			return false, nil // An ambiguous Start cannot justify an unfenced failure.
+			return false, fmt.Errorf("%w: ambiguous Start for task %s", errHandoverBlocked, record.TaskID)
 		}
 		err := api.AgentFail(ctx, record.TaskID, "Sandbox execution stopped during handover", "runtime_recovery", execution.Result{})
 		if errors.Is(err, multica.ErrDeferred) {
-			return false, nil
+			return false, fmt.Errorf("%w: deferred terminal report for task %s", errHandoverBlocked, record.TaskID)
 		}
 		return err == nil, err
 	default:
-		return false, nil
+		return false, fmt.Errorf("%w: unconfirmed task %s", errHandoverBlocked, record.TaskID)
 	}
 }
 
 // peerRecovery runs only under the claim lock. Holding the peer's journal lock
 // until cleanup and settlement finish prevents that slot from starting again.
-func peerRecovery(ctx context.Context, c Config, api *multica.Client) (bool, error) {
+func (r *slotRecovery) peerRecovery(ctx context.Context, c Config, api *multica.Client) (bool, error) {
 	h := *c.Handover
 	peer := "blue"
 	if h.Slot == peer {
@@ -91,23 +106,37 @@ func peerRecovery(ctx context.Context, c Config, api *multica.Client) (bool, err
 	}
 	j, err := instance.OpenJournal(filepath.Join(h.Dir, "attempts-"+peer))
 	if errors.Is(err, instance.ErrInUse) {
+		*r = slotRecovery{}
 		return true, nil // The predecessor is still running its own attempts.
 	}
 	if err != nil {
 		return false, err
 	}
 	defer j.Close()
-	records, err := j.Pending()
-	if err != nil || len(records) == 0 {
-		return err == nil, err
-	}
-	backend := docker.Backend{Owner: handoverOwner(c.Daemon, peer)}
-	if err = backend.Reconcile(ctx); err != nil {
+	epoch, err := os.ReadFile(filepath.Join(h.Dir, "epoch-"+peer))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
+	}
+	if r.epoch != string(epoch) {
+		*r = slotRecovery{epoch: string(epoch)}
+	}
+	if !r.cleaned {
+		backend := docker.Backend{Owner: handoverOwner(c.Daemon, peer)}
+		if err = backend.Reconcile(ctx); err != nil {
+			return false, err
+		}
+		r.cleaned = true
 	}
 	client := *api
 	if err = client.UseOutbox(handoverOutbox(h, peer)); err != nil {
 		return false, err
+	}
+	client.OnTerminalReplay(j.Acknowledge)
+	if !r.replayed {
+		r.replayed = true
+		if _, err := client.ReplayNow(ctx); err != nil {
+			return false, err
+		}
 	}
 	return settleHandover(ctx, &client, j)
 }
@@ -130,11 +159,11 @@ func (c Config) checkHandover() error {
 	return nil
 }
 
-func openHandover(h HandoverConfig, scope identity) (*handoverState, error) {
+func openHandover(ctx context.Context, h HandoverConfig, scope identity) (*handoverState, error) {
 	if err := os.MkdirAll(h.Dir, 0700); err != nil {
 		return nil, err
 	}
-	unlock, err := instance.Lock(filepath.Join(h.Dir, "scope.lock"))
+	unlock, err := waitScopeLock(ctx, filepath.Join(h.Dir, "scope.lock"))
 	if err != nil {
 		return nil, err
 	}
@@ -146,5 +175,74 @@ func openHandover(h HandoverConfig, scope identity) (*handoverState, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &handoverState{journal: j, turn: &claimTurn{path: filepath.Join(h.Dir, "claims.lock"), journal: j}}, nil
+	if err := writeHandoverState(filepath.Join(h.Dir, "epoch-"+h.Slot), guuid.NewString()); err != nil {
+		j.Close()
+		return nil, err
+	}
+	return &handoverState{journal: j, rolePath: filepath.Join(h.Dir, "role-"+h.Slot), turn: &claimTurn{path: filepath.Join(h.Dir, "claims.lock"), journal: j}}, nil
+}
+
+func waitScopeLock(ctx context.Context, path string) (func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		unlock, err := instance.Lock(path)
+		if !errors.Is(err, instance.ErrInUse) {
+			return unlock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for handover scope: %w", ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func readSlotRole(path string, initialStandby bool) (bool, error) {
+	role, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return initialStandby, writeSlotRole(path, initialStandby)
+	}
+	if err != nil {
+		return false, err
+	}
+	switch string(role) {
+	case "active":
+		return false, nil
+	case "standby":
+		return true, nil
+	default:
+		return false, errors.New("invalid persisted handover slot role")
+	}
+}
+
+func writeSlotRole(path string, standby bool) error {
+	role := "active"
+	if standby {
+		role = "standby"
+	}
+	return writeHandoverState(path, role)
+}
+
+func writeHandoverState(path, value string) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".handover-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.WriteString(value); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(parent.Sync(), parent.Close())
 }

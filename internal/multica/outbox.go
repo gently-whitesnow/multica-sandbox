@@ -41,11 +41,15 @@ const (
 
 // Outbox persists terminal callbacks before delivery and replays them until Multica acknowledges.
 type Outbox struct {
-	dir    string
-	mu     sync.Mutex
-	flight map[string]bool
-	now    func() time.Time
+	dir      string
+	mu       sync.Mutex
+	flight   map[string]bool
+	now      func() time.Time
+	onReplay func(string) error
 }
+
+// OnTerminalReplay is set before serving, and runs after an acknowledged replay.
+func (c *Client) OnTerminalReplay(ack func(string) error) { c.outbox.onReplay = ack }
 
 type pending struct {
 	Version       int        `json:"version"`
@@ -143,6 +147,13 @@ func countJSONFiles(dir string) (int, error) {
 
 // Replay retries due queued callbacks once each; it runs before workspace recovery.
 func (c *Client) Replay(ctx context.Context) (int, error) {
+	return c.replay(ctx, false)
+}
+
+// ReplayNow gives every report one immediate attempt, regardless of backoff.
+func (c *Client) ReplayNow(ctx context.Context) (int, error) { return c.replay(ctx, true) }
+
+func (c *Client) replay(ctx context.Context, immediate bool) (int, error) {
 	o := c.outbox
 	if o == nil {
 		return 0, nil
@@ -166,13 +177,20 @@ func (c *Client) Replay(ctx context.Context) (int, error) {
 			errs = errors.Join(errs, err)
 			continue
 		}
-		if record.NextAt.After(o.now()) || !o.begin(record.Terminal.Task) {
+		if (!immediate && record.NextAt.After(o.now())) || !o.begin(record.Terminal.Task) {
 			continue
 		}
 		// A replay resends a report whose earlier delivery failed.
 		err = c.sendTerminal(resent(ctx), record.Terminal)
-		if err == nil {
-			err = o.remove(record.Terminal.Task)
+		if err == nil || o.onReplay != nil && Missing(err) {
+			if o.onReplay != nil {
+				err = o.onReplay(record.Terminal.Task)
+			} else {
+				err = nil
+			}
+			if err == nil {
+				err = o.remove(record.Terminal.Task)
+			}
 			if err == nil {
 				delivered++
 			}

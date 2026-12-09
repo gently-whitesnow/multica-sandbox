@@ -43,6 +43,8 @@ type fleet struct {
 	persistClaim func(multica.Task) error
 	claimTurn    *claimTurn
 	recoverSlots func(context.Context) (bool, error)
+	recoveryWait string
+	rolePath     string
 	// active holds attempts by key; perRuntime counts them per workspace runtime.
 	active     map[string]running
 	perRuntime map[string]int
@@ -105,7 +107,11 @@ func serveFleet(ctx context.Context, c Config, dir string, api fleetAPI, p *cont
 	if c.handover != nil {
 		f.claimTurn = c.handover.turn
 		f.recoverSlots = c.handover.recoverSlots
-		f.draining = c.Handover.Standby
+		f.rolePath = c.handover.rolePath
+		f.draining, err = readSlotRole(f.rolePath, c.Handover.Standby)
+		if err != nil {
+			return err
+		}
 		f.metrics.Draining(f.draining)
 	}
 	if policy != nil {
@@ -175,6 +181,11 @@ func (f *fleet) serve(ctx context.Context, execute func(context.Context, multica
 				}
 			}
 		case cmd := <-f.control:
+			if f.rolePath != "" {
+				if err := writeSlotRole(f.rolePath, cmd != ControlResume); err != nil {
+					return err
+				}
+			}
 			switch cmd {
 			case ControlDrain:
 				f.setDraining(true)
@@ -234,9 +245,7 @@ func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica
 		}
 		if f.recoverSlots != nil {
 			ok, err := f.recoverSlots(ctx)
-			if err != nil {
-				f.log.Warn("claims held for handover recovery", "error", err.Error())
-			}
+			f.setRecoveryWait(ok, err)
 			if err != nil || !ok {
 				return nil
 			}
@@ -292,10 +301,30 @@ func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica
 }
 
 func (f *fleet) releaseClaimTurn() error {
-	if f.claimTurn == nil || (!f.draining && !f.retiring) {
+	if f.claimTurn == nil || (!f.draining && !f.retiring && f.stopping == nil) {
 		return nil
 	}
 	return f.claimTurn.releaseWhenSettled()
+}
+
+func (f *fleet) setRecoveryWait(ok bool, err error) {
+	if ok && err == nil {
+		if f.recoveryWait != "" {
+			f.metrics.Paused(false, "")
+			f.log.Info("handover recovery complete")
+			f.recoveryWait = ""
+		}
+		return
+	}
+	reason := "waiting for recovery"
+	if err != nil {
+		reason = err.Error()
+	}
+	f.metrics.Paused(true, "handover_recovery")
+	if f.recoveryWait != reason {
+		f.log.Warn("claims held for handover recovery", "reason", reason)
+		f.recoveryWait = reason
+	}
 }
 
 type claimTurn struct {
@@ -402,6 +431,12 @@ func (f *fleet) checkRetire() (bool, error) {
 			return true, err
 		}
 	}
+	if f.claimTurn != nil {
+		records, err := f.claimTurn.journal.Pending()
+		if err != nil || len(records) != 0 {
+			return true, errors.Join(err, fmt.Errorf("retirement left %d unresolved journal records", len(records)))
+		}
+	}
 	f.log.Info("controller retired")
 	return true, f.stopping
 }
@@ -458,7 +493,8 @@ func (f *fleet) completed(done completion) error {
 		return nil
 	}
 	var cleanup *controller.CleanupError
-	if errors.As(done.err, &cleanup) {
+	var uncertain *controller.UncertainStartError
+	if errors.As(done.err, &cleanup) || errors.As(done.err, &uncertain) {
 		return done.err
 	}
 	if f.tolerate("attempt", done.err, "runtime", done.runtime) == nil {

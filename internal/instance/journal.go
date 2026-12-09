@@ -218,6 +218,31 @@ func (j *Journal) Forget(a Attempt) error {
 	return syncDirectory(j.dir)
 }
 
+// Acknowledge removes the confirmed execution whose terminal report was replayed.
+// An unconfirmed dispatch must never be removed by a result callback.
+func (j *Journal) Acknowledge(id string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.release == nil || !canonicalID(id) {
+		return errors.New("closed journal or invalid task ID")
+	}
+	path := filepath.Join(j.dir, id+".json")
+	record, err := readAttempt(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return syncDirectory(j.dir)
+	}
+	if err != nil {
+		return err
+	}
+	if record.State != Started {
+		return errors.New("cannot acknowledge an unconfirmed start")
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDirectory(j.dir)
+}
+
 func sameAttempt(a, b Attempt) bool {
 	return a.TaskID == b.TaskID && a.RuntimeID == b.RuntimeID && a.DispatchedAt.Equal(b.DispatchedAt)
 }

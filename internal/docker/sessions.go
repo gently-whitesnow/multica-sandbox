@@ -94,24 +94,11 @@ func sessionName(owner string, w execution.Workdir) (string, string) {
 
 // acquire marks a volume busy, waiting up to sessionBusyWait for its current holder.
 func (s *Sessions) acquire(ctx context.Context, name string) bool {
-	deadline := time.Now().Add(sessionBusyWait)
+	ctx, cancel := context.WithTimeout(ctx, sessionBusyWait)
+	defer cancel()
 	for {
-		s.mu.Lock()
-		if s.busy == nil {
-			s.busy = map[string]bool{}
-		}
-		if !s.busy[name] {
-			if s.Shared && !s.lockVolume(ctx, name) {
-				s.mu.Unlock()
-				return false
-			}
-			s.busy[name] = true
-			s.mu.Unlock()
+		if s.tryAcquire(ctx, name) {
 			return true
-		}
-		s.mu.Unlock()
-		if time.Now().After(deadline) {
-			return false
 		}
 		select {
 		case <-ctx.Done():
@@ -121,16 +108,25 @@ func (s *Sessions) acquire(ctx context.Context, name string) bool {
 	}
 }
 
-// lockVolume runs under mu. A dead controller releases its flock before Docker
-// necessarily removes its containers. Treat any remaining mount as busy.
-func (s *Sessions) lockVolume(ctx context.Context, name string) bool {
-	unlock, err := instance.Lock(filepath.Join(s.Dir, name+".lock"))
-	if err != nil {
+func (s *Sessions) tryAcquire(ctx context.Context, name string) bool {
+	s.mu.Lock()
+	if s.busy[name] || ctx.Err() != nil {
+		s.mu.Unlock()
 		return false
 	}
-	data, err := command(ctx, "ps", "-aq", "--filter", "volume="+name)
-	if err != nil || len(strings.Fields(string(data))) != 0 {
-		unlock()
+	if s.busy == nil {
+		s.busy = map[string]bool{}
+	}
+	s.busy[name] = true
+	s.mu.Unlock()
+	if !s.Shared {
+		return true
+	}
+	unlock := s.lockVolume(ctx, name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if unlock == nil {
+		delete(s.busy, name)
 		return false
 	}
 	if s.locks == nil {
@@ -138,6 +134,21 @@ func (s *Sessions) lockVolume(ctx context.Context, name string) bool {
 	}
 	s.locks[name] = unlock
 	return true
+}
+
+// A dead controller releases its flock before Docker
+// necessarily removes its containers. Treat any remaining mount as busy.
+func (s *Sessions) lockVolume(ctx context.Context, name string) func() {
+	unlock, err := instance.Lock(filepath.Join(s.Dir, name+".lock"))
+	if err != nil {
+		return nil
+	}
+	data, err := command(ctx, "ps", "-aq", "--filter", "volume="+name)
+	if err != nil || len(strings.Fields(string(data))) != 0 {
+		unlock()
+		return nil
+	}
+	return unlock
 }
 
 // release records the last use and frees the volume for the next run.

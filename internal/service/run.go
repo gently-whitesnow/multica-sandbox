@@ -66,7 +66,10 @@ func run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 	}
 	scope := identity{strings.TrimRight(c.Server, "/"), c.Daemon, scopeID}
 	if c.Handover != nil {
-		c.handover, err = openHandover(*c.Handover, scope)
+		if filepath.Clean(stateDir) == c.Handover.Dir {
+			return fmt.Errorf("handover shared directory must differ from slot state")
+		}
+		c.handover, err = openHandover(ctx, *c.Handover, scope)
 		if err != nil {
 			return err
 		}
@@ -79,19 +82,30 @@ func run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 	if c.Handover != nil {
 		outbox = handoverOutbox(*c.Handover, c.Handover.Slot)
 		ownSettled := false
+		ownReplayed := false
+		var peer slotRecovery
 		c.handover.recoverSlots = func(ctx context.Context) (bool, error) {
 			if !ownSettled {
+				if !ownReplayed {
+					ownReplayed = true
+					if _, err := api.ReplayNow(ctx); err != nil {
+						return false, err
+					}
+				}
 				ok, err := settleHandover(ctx, api, c.handover.journal)
 				if err != nil || !ok {
 					return false, err
 				}
 				ownSettled = true
 			}
-			return peerRecovery(ctx, c, api)
+			return peer.peerRecovery(ctx, c, api)
 		}
 	}
 	if err = api.UseOutbox(outbox); err != nil {
 		return err
+	}
+	if c.handover != nil {
+		api.OnTerminalReplay(c.handover.journal.Acknowledge)
 	}
 	duration, err := time.ParseDuration(c.Timeout)
 	if err != nil || duration <= 0 {

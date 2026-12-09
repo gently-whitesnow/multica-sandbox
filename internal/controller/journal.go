@@ -3,11 +3,19 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/gently-whitesnow/multica-sandbox/internal/instance"
 	"github.com/gently-whitesnow/multica-sandbox/internal/multica"
 )
+
+type UncertainStartError struct{ Err error }
+
+func (e *UncertainStartError) Error() string {
+	return fmt.Sprintf("unconfirmed Multica Start: %v", e.Err)
+}
+func (e *UncertainStartError) Unwrap() error { return e.Err }
 
 func (p *Probe) start(ctx context.Context, task multica.Task) (bool, error) {
 	if err := p.API.RenewPreparation(ctx, task); err != nil {
@@ -28,11 +36,14 @@ func (p *Probe) start(ctx context.Context, task multica.Task) (bool, error) {
 			return false, p.forget(task)
 		}
 		// The server may have accepted Start even when its response was lost.
+		if p.Journal != nil {
+			return false, &UncertainStartError{Err: err}
+		}
 		return false, err
 	}
 	if p.Journal != nil {
 		if err := p.Journal.MarkStarted(journalAttempt(task)); err != nil {
-			return false, err
+			return false, &UncertainStartError{Err: err}
 		}
 	}
 	return true, nil
