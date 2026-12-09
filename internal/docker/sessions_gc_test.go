@@ -94,12 +94,12 @@ func TestSweepRunsAtStartAndEveryInterval(t *testing.T) {
 	var calls, reports atomic.Int32
 	done := make(chan struct{})
 	go func() {
-		sweep(ctx, 10*time.Millisecond, time.Hour, nil, func(context.Context) error {
+		sweep(ctx, 10*time.Millisecond, time.Hour, nil, func(context.Context) (bool, error) {
 			if calls.Add(1) >= 3 {
 				cancel()
 			}
-			return errors.New("docker unavailable")
-		}, nil, func(error) { reports.Add(1) })
+			return true, errors.New("docker unavailable")
+		}, nil, nil, func(error) { reports.Add(1) })
 		close(done)
 	}()
 	select {
@@ -277,12 +277,12 @@ func TestSweepPrunesAgedArtifactsAndBoundsBytes(t *testing.T) {
 func TestSweepRelievesBetweenCollections(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var relieved atomic.Int32
-	go sweep(ctx, time.Hour, 5*time.Millisecond, nil, func(context.Context) error { return nil }, func(context.Context) error {
+	go sweep(ctx, time.Hour, 5*time.Millisecond, nil, func(context.Context) (bool, error) { return true, nil }, func(context.Context) error {
 		if relieved.Add(1) == 2 {
 			cancel()
 		}
 		return nil
-	}, func(error) {})
+	}, nil, func(error) {})
 	select {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):

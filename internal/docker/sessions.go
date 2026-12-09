@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -170,6 +171,20 @@ func (s *Sessions) reapStuck(ctx context.Context, name string) {
 	s.mu.Unlock()
 }
 
+func (s *Sessions) reapAllStuck(ctx context.Context) {
+	s.mu.Lock()
+	names := make([]string, 0, len(s.stuckGC))
+	for name := range s.stuckGC {
+		names = append(names, name)
+	}
+	s.mu.Unlock()
+	for _, name := range names {
+		s.reapStuck(ctx, name)
+	}
+	if s.Mirrors != nil {
+		s.Mirrors.reapDropStuck(ctx)
+	}
+}
 // TouchSession records a fresh last-use timestamp for a recovered session volume.
 func TouchSession(dir, name string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -236,10 +251,22 @@ func (s *Sessions) Sweep(ctx context.Context, owner string, report func(error)) 
 	if s.Disk != nil {
 		relieve = func(ctx context.Context) error { return s.relieve(ctx, owner) }
 	}
-	sweep(ctx, s.Interval, pressureEvery, s.Wake, func(ctx context.Context) error { return s.collect(ctx, owner, true) }, relieve, report)
+	sweep(ctx, s.Interval, pressureEvery, s.Wake,
+		func(ctx context.Context) (bool, error) {
+			s.reapAllStuck(ctx)
+			return s.collectStatus(ctx, owner, true)
+		},
+		func(ctx context.Context) error {
+			s.reapAllStuck(ctx)
+			if relieve != nil {
+				return relieve(ctx)
+			}
+			return nil
+		},
+		s.allowed, report)
 }
 
-func sweep(ctx context.Context, every, pressure time.Duration, wake <-chan struct{}, collect, relieve func(context.Context) error, report func(error)) {
+func sweep(ctx context.Context, every, pressure time.Duration, wake <-chan struct{}, collect func(context.Context) (bool, error), relieve func(context.Context) error, allowed func() bool, report func(error)) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	var pressured <-chan time.Time
@@ -248,22 +275,46 @@ func sweep(ctx context.Context, every, pressure time.Duration, wake <-chan struc
 		defer p.Stop()
 		pressured = p.C
 	}
-	run := func(f func(context.Context) error) {
-		if err := f(ctx); err != nil && ctx.Err() == nil {
+	var retry <-chan time.Time
+	var retryTicker *time.Ticker
+	stopRetry := func() {
+		if retryTicker != nil {
+			retryTicker.Stop()
+			retryTicker = nil
+			retry = nil
+		}
+	}
+	defer stopRetry()
+	runCollect := func(wantRetry bool) {
+		ok, err := collect(ctx)
+		if err != nil && ctx.Err() == nil {
+			report(err)
+		}
+		if ok || (allowed != nil && !allowed()) {
+			stopRetry()
+		} else if wantRetry && retryTicker == nil {
+			retryTicker = time.NewTicker(5 * time.Second)
+			retry = retryTicker.C
+		}
+	}
+	runRelieve := func() {
+		if err := relieve(ctx); err != nil && ctx.Err() == nil {
 			report(err)
 		}
 	}
-	run(collect)
+	runCollect(false)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
-			run(collect)
+			runCollect(true)
+		case <-retry:
+			runCollect(true)
 		case <-ticker.C:
-			run(collect)
+			runCollect(false)
 		case <-pressured:
-			run(relieve)
+			runRelieve()
 		}
 	}
 }
@@ -311,14 +362,19 @@ func (s *Sessions) lockGC() (func(), bool, error) {
 }
 
 func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) error {
+	_, err := s.collectStatus(ctx, owner, byIssue)
+	return err
+}
+
+func (s *Sessions) collectStatus(ctx context.Context, owner string, byIssue bool) (bool, error) {
 	unlock, ok, err := s.lockGC()
 	if err != nil || !ok {
-		return err
+		return false, err
 	}
 	defer unlock()
 	labels, err := s.list(ctx, owner)
 	if err != nil {
-		return err
+		return true, err
 	}
 	checked, closed := time.Now(), map[string]time.Time{}
 	if byIssue && s.Closed != nil {
@@ -328,16 +384,10 @@ func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) erro
 	candidates, err := s.candidates(labels, closed, checked)
 	kept := len(labels)
 	lifetime := Reclaim{Trigger: "lifetime"}
-	for _, c := range candidates {
-		if !s.allowed() || ctx.Err() != nil {
-			break
-		}
-		if !c.gone && kept <= s.Max {
-			continue
-		}
+	removeCandidate := func(c sessionCandidate) {
 		s.reapStuck(ctx, c.name)
 		if !s.reserve(ctx, idleVolume{c.name, c.used}) {
-			continue
+			return
 		}
 		rmErr := s.remove(ctx, c.name)
 		if rmErr == nil {
@@ -348,14 +398,31 @@ func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) erro
 		err = errors.Join(err, rmErr)
 		s.unreserve(c.name)
 	}
+	// First remove expired and closed-issue sessions, then apply the Max LRU cap to what remains.
+	for _, c := range candidates {
+		if !s.allowed() || ctx.Err() != nil {
+			break
+		}
+		if c.gone {
+			removeCandidate(c)
+		}
+	}
+	for _, c := range candidates {
+		if !s.allowed() || ctx.Err() != nil || kept <= s.Max {
+			break
+		}
+		if !c.gone {
+			removeCandidate(c)
+		}
+	}
 	// A mirror failure does not hold back the volumes' collection.
 	var mirrorErr error
 	if byIssue && s.Mirrors != nil && s.allowed() {
-		mirrorErr = s.Mirrors.expire(ctx, &lifetime)
+		mirrorErr = s.Mirrors.expire(ctx, &lifetime, s.allowed)
 	}
 	s.reclaimed(lifetime, before)
 	if !byIssue || err != nil || !s.allowed() {
-		return errors.Join(err, mirrorErr)
+		return true, errors.Join(err, mirrorErr)
 	}
 	if s.ArtifactAge > 0 {
 		before, age := s.available(), Reclaim{Trigger: "age"}
@@ -365,13 +432,13 @@ func (s *Sessions) collect(ctx context.Context, owner string, byIssue bool) erro
 		}
 		s.reclaimed(age, before)
 		if err != nil {
-			return errors.Join(err, mirrorErr)
+			return true, errors.Join(err, mirrorErr)
 		}
 	}
 	if s.Budget > 0 {
-		return errors.Join(mirrorErr, s.budget(ctx, owner, labels))
+		return true, errors.Join(mirrorErr, s.budget(ctx, owner, labels))
 	}
-	return mirrorErr
+	return true, mirrorErr
 }
 
 // relieve, below the claim pause watermark, prunes and then removes idle volumes and
@@ -553,6 +620,9 @@ func (s *Sessions) remove(ctx context.Context, name string) error {
 // unless a cut helper container may still run.
 func (s *Sessions) gc(ctx context.Context, owner, name string, prune bool) (helperUsage, bool, error) {
 	mode, container := "du", name+"-gc"
+	if s.Shared {
+		container += "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
 	if prune {
 		mode = "prune"
 	}

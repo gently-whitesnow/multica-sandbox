@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -100,6 +101,10 @@ func (m *Mirrors) Ensure(ctx context.Context, workspace, url string) (string, fu
 			if !errors.Is(lockErr, instance.ErrInUse) {
 				m.report(lockErr)
 			}
+			return "", nil, false
+		}
+		if m.fetch == nil && m.hasMirrorContainer(ctx, "label="+mirrorDropLabel+"="+volume) {
+			useUnlock()
 			return "", nil, false
 		}
 	}
@@ -408,12 +413,15 @@ func (m *Mirrors) sizes(volume string) map[string]int64 {
 }
 
 // expire removes mirrors unused for TTL and measures every volume.
-func (m *Mirrors) expire(ctx context.Context, r *Reclaim) error {
+func (m *Mirrors) expire(ctx context.Context, r *Reclaim, allowed func() bool) error {
 	volumes, err := m.volumes(ctx)
 	if err != nil {
 		return err
 	}
 	for _, volume := range volumes {
+		if ctx.Err() != nil || allowed != nil && !allowed() {
+			break
+		}
 		idle, _ := m.idle([]string{volume})
 		doomed := []idleMirror{}
 		for _, v := range idle {
@@ -525,11 +533,14 @@ func (m *Mirrors) drop(ctx context.Context, volume string, mirrors []idleMirror,
 			unlock()
 		}
 	}
-	if m.Shared && len(keys) > 0 && m.hasMirrorContainer(ctx, "label="+mirrorVolLabel+"="+volume) {
+	if m.Shared && m.hasMirrorContainer(ctx, "label="+mirrorVolLabel+"="+volume) {
 		release()
 		return lockErr
 	}
 	container := volume + "-gc"
+	if m.Shared {
+		container += "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
 	out, err := commandWithin(ctx, gcTimeout, append([]string{"run", "--rm", "--name", container, "--label", ownerLabel + "=" + m.Workloads.Owner,
 		"--label", mirrorVolLabel + "=" + volume, "--label", mirrorDropLabel + "=" + volume, "--pull=never", "--runtime=runc",
 		"--network=none", "--read-only", "--user=" + AttemptUser, "--cap-drop=ALL", "--security-opt=no-new-privileges=true",

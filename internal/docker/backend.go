@@ -145,10 +145,14 @@ func (b *Backend) Reconcile(ctx context.Context) error {
 	}
 	for _, id := range strings.Fields(string(data)) {
 		if b.TouchSession != nil {
-			if mounts, mErr := command(ctx, "inspect", "--format", `{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}`, id); mErr == nil {
-				for _, vol := range strings.Fields(string(mounts)) {
-					if strings.HasPrefix(vol, "multica-sandbox-session-") {
-						_ = b.TouchSession(vol)
+			mounts, mErr := command(ctx, "inspect", "--format", `{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}`, id)
+			if mErr != nil {
+				return mErr
+			}
+			for _, vol := range strings.Fields(string(mounts)) {
+				if strings.HasPrefix(vol, "multica-sandbox-session-") {
+					if tErr := b.TouchSession(vol); tErr != nil {
+						return tErr
 					}
 				}
 			}

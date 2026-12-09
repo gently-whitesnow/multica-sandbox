@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -99,5 +100,49 @@ exit 0
 	info, err := os.Stat(filepath.Join(dir, "peer-busy"))
 	if err != nil || !info.ModTime().After(old) {
 		t.Fatalf("TouchSession did not advance mtime: err=%v mod=%v", err, info)
+	}
+}
+
+func TestCollectRemovesClosedBeforeApplyingMaxLRU(t *testing.T) {
+	dir := t.TempDir()
+	dockerStub := `#!/bin/sh
+if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
+  printf 'open-older ws/agent/i-open\nclosed-newer ws/agent/i-closed\n'
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(dockerStub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	now := time.Now()
+	older := now.Add(-40 * time.Minute)
+	newer := now.Add(-20 * time.Minute)
+	for name, ts := range map[string]time.Time{"open-older": older, "closed-newer": newer} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Sessions{
+		Dir:   dir,
+		TTL:   2 * time.Hour,
+		Grace: 10 * time.Minute,
+		Max:   1,
+		Closed: func(_ context.Context, _ string, _ []string) map[string]time.Time {
+			return map[string]time.Time{"i-closed": now.Add(-30 * time.Minute)}
+		},
+	}
+	if err := s.collect(t.Context(), "owner", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "open-older")); err != nil {
+		t.Fatalf("open-older should have been preserved when closed-newer satisfied Max=1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "closed-newer")); !os.IsNotExist(err) {
+		t.Fatalf("closed-newer should have been removed: %v", err)
 	}
 }
