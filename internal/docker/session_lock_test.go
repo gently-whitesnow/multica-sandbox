@@ -194,3 +194,41 @@ exit 0
 		t.Fatalf("removed volumes = %q; want only closed-newer", string(removed))
 	}
 }
+
+func TestCollectStopsMaxPassAfterPartialRemovalError(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "removed.log")
+	dockerStub := `#!/bin/sh
+if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
+  printf 'open-older ws/agent/i-1\nopen-newer ws/agent/i-2\n'
+elif [ "$1" = "volume" ] && [ "$2" = "rm" ]; then
+  printf '%s\n' "$4" >> "` + logFile + `"
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(dockerStub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	now := time.Now()
+	for name, ts := range map[string]time.Time{"open-older": now.Add(-40 * time.Minute), "open-newer": now.Add(-20 * time.Minute)} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "open-older.gc", "keep"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := &Sessions{Dir: dir, TTL: 2 * time.Hour, Max: 1}
+	if err := s.collect(t.Context(), "owner", true); err == nil {
+		t.Fatal("expected error from removing non-empty .gc dir")
+	}
+	removed, _ := os.ReadFile(logFile)
+	if string(removed) != "open-older\n" {
+		t.Fatalf("removed volumes = %q; want only open-older", string(removed))
+	}
+}
