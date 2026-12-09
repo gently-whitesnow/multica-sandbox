@@ -47,7 +47,7 @@ func gitServer(t *testing.T, root string, seen *[]string) *httptest.Server {
 	return server
 }
 
-func TestGitRelayServesBoundHostRepositories(t *testing.T) {
+func TestGitRelayServesDefaultHostRepositories(t *testing.T) {
 	bare := origin(t)
 	root := filepath.Dir(bare)
 	git(t, root, "clone", "-q", "--bare", bare, filepath.Join(root, "other.git"))
@@ -60,8 +60,9 @@ func TestGitRelayServesBoundHostRepositories(t *testing.T) {
 	if err := os.WriteFile(secret, []byte("host-secret\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	hosts, err := NewHosts(Config{Version: 1, AllowHTTP: true, Hosts: []Host{
-		{WorkspaceID: workspace, Host: "git.example.test", Upstream: upstream.URL, Username: "x-access-token", PasswordFile: secret},
+	hosts, err := NewHosts(Config{Version: 1, AllowHTTP: true, DefaultHosts: []Host{
+		{Host: "git.example.test", Upstream: upstream.URL, Username: "x-access-token", PasswordFile: secret},
+	}, Hosts: []Host{
 		{WorkspaceID: "10000000-0000-4000-8000-000000000002", Host: "other.example.test", Upstream: upstream.URL},
 	}})
 	if err != nil {

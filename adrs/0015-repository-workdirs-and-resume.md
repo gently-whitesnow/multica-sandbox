@@ -109,6 +109,10 @@ credential allows; per-repository grants bounded Git alone, not the forge API. C
 keeps upstream's workspace check. The global Git config holds the hosts' agreed commit
 identity, else the agent default.
 
+Controllers serving one trust domain may opt into shared Git/Forge credentials
+by configuring `default_hosts`. A workspace-specific entry replaces the default
+for that host. Without defaults, hosts still require explicit workspace bindings.
+
 ## Consequences
 
 Agents work on repositories and continue sessions without credentials in the

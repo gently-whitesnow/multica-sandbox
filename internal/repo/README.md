@@ -31,6 +31,12 @@ Add to `opencode` (`deploy/opencode.example.json`); all require `multica_relay`:
     (`glab`; sends `PRIVATE-TOKEN`, or bearer with `api_auth: "bearer"`).
   - `commit_name` / `commit_email`: checkout commit identity (default: agent name and
     `agent@multica-sandbox.invalid`).
+  - Optional `default_hosts` entries omit `workspace_id` and apply to every workspace
+    served by this controller, including newly discovered ones. An entry in `hosts`
+    for the same workspace and host replaces the entire default, including whether
+    the forge API is enabled. Unconfigured hosts remain denied. Use defaults only
+    when every workspace may use the shared credential for all repositories and API
+    operations it allows; a task's repository list does not scope the credential.
 
 The agent image must include `git` (verified at startup; see `examples/agent-image/debian.Dockerfile`).
 With `mirrors`, new checkouts borrow objects from read-only per-workspace mirrors (ADR 0035).

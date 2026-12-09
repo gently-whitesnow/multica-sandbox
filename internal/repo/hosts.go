@@ -17,12 +17,13 @@ import (
 	"github.com/gently-whitesnow/multica-sandbox/internal/relay"
 )
 
-// Config binds Git hosts to workspace-scoped credentials. Files are reread per request,
+// Config binds Git hosts to workspace-scoped or explicitly shared credentials. Files are reread per request,
 // so external issuers can rotate them.
 type Config struct {
-	Version   int    `json:"version"`
-	AllowHTTP bool   `json:"allow_http,omitempty"`
-	Hosts     []Host `json:"hosts"`
+	Version      int    `json:"version"`
+	AllowHTTP    bool   `json:"allow_http,omitempty"`
+	Hosts        []Host `json:"hosts"`
+	DefaultHosts []Host `json:"default_hosts,omitempty"`
 }
 
 // Host is the claim URL host, e.g. github.com. Upstream defaults to https://<host>.
@@ -32,7 +33,7 @@ type Config struct {
 // DefaultEmail. API, with a password file, is the forge API origin (for example
 // https://api.github.com) that gh reaches through the forge relay.
 type Host struct {
-	WorkspaceID  string `json:"workspace_id"`
+	WorkspaceID  string `json:"workspace_id,omitempty"`
 	Host         string `json:"host"`
 	Upstream     string `json:"upstream,omitempty"`
 	Username     string `json:"username,omitempty"`
@@ -87,11 +88,15 @@ func ReadConfig(path string) (*Hosts, error) {
 }
 
 func NewHosts(c Config) (*Hosts, error) {
-	if c.Version != 1 || len(c.Hosts) == 0 || len(c.Hosts) > 256 {
+	count := len(c.Hosts) + len(c.DefaultHosts)
+	if c.Version != 1 || count == 0 || count > 256 {
 		return nil, errors.New("Git host configuration version 1 with 1-256 hosts required")
 	}
 	h := &Hosts{bindings: map[[2]string]binding{}}
-	for _, host := range c.Hosts {
+	for i, host := range slices.Concat(c.Hosts, c.DefaultHosts) {
+		if i < len(c.Hosts) && !uuid.MatchString(host.WorkspaceID) || i >= len(c.Hosts) && host.WorkspaceID != "" {
+			return nil, errors.New("Git hosts require a workspace UUID; default_hosts must not specify a workspace")
+		}
 		key := [2]string{host.WorkspaceID, host.Host}
 		upstream := host.Upstream
 		if upstream == "" {
@@ -109,7 +114,7 @@ func NewHosts(c Config) (*Hosts, error) {
 		if err != nil {
 			return nil, fmt.Errorf("Git host %.64q: %w", host.Host, err)
 		}
-		if !uuid.MatchString(host.WorkspaceID) || !hostName.MatchString(host.Host) || !valid || h.bindings[key].origin != nil ||
+		if !hostName.MatchString(host.Host) || !valid || h.bindings[key].origin != nil ||
 			(host.PasswordFile != "" && (!filepath.IsAbs(host.PasswordFile) || host.Username == "" || strings.ContainsAny(host.Username, ":\r\n\x00"))) ||
 			(host.PasswordFile == "" && host.Username != "") || (host.CommitName == "") != (host.CommitEmail == "") ||
 			!plain(host.CommitName) || !plain(host.CommitEmail) || strings.ContainsAny(host.CommitEmail, " <>") {
@@ -154,12 +159,11 @@ func (h *Hosts) APINames() []string {
 // apiHosts lists the workspace's forge hosts with an API of the forge kind ("" for any).
 func (h *Hosts) apiHosts(workspace, forge string) []string {
 	hosts := []string{}
-	for key, b := range h.bindings {
-		if key[0] == workspace && b.api != nil && (forge == "" || b.forge == forge) {
-			hosts = append(hosts, key[1])
+	for _, host := range h.gitHosts(workspace) {
+		if b, _ := h.lookup(workspace, host); b.api != nil && (forge == "" || b.forge == forge) {
+			hosts = append(hosts, host)
 		}
 	}
-	slices.Sort(hosts)
 	return hosts
 }
 
@@ -174,7 +178,7 @@ type upstreamAPI struct {
 func (h *Hosts) api(workspace, name string) (upstreamAPI, error) {
 	for _, host := range h.apiHosts(workspace, "") {
 		if APIName(host) == name {
-			b := h.bindings[[2]string{workspace, host}]
+			b, _ := h.lookup(workspace, host)
 			password, ok := secret(b.password)
 			out := upstreamAPI{origin: b.api, forge: b.forge, header: "Authorization", auth: "token " + password}
 			switch {
@@ -192,28 +196,42 @@ func (h *Hosts) api(workspace, name string) (upstreamAPI, error) {
 	return upstreamAPI{}, relay.ErrPolicy
 }
 
-// gitHosts lists the workspace's bound Git hosts, sorted.
+// gitHosts lists the workspace's effective Git hosts, sorted.
 func (h *Hosts) gitHosts(workspace string) []string {
 	hosts := []string{}
+	if !uuid.MatchString(workspace) {
+		return hosts
+	}
 	for key := range h.bindings {
-		if key[0] == workspace {
+		if key[0] == workspace || key[0] == "" {
 			hosts = append(hosts, key[1])
 		}
 	}
 	slices.Sort(hosts)
-	return hosts
+	return slices.Compact(hosts)
+}
+
+func (h *Hosts) lookup(workspace, host string) (binding, bool) {
+	if !uuid.MatchString(workspace) {
+		return binding{}, false
+	}
+	if b, ok := h.bindings[[2]string{workspace, host}]; ok {
+		return b, true
+	}
+	b, ok := h.bindings[[2]string{"", host}]
+	return b, ok
 }
 
 // Has reports whether the workspace has a binding for host.
 func (h *Hosts) Has(workspace, host string) bool {
-	_, ok := h.bindings[[2]string{workspace, host}]
+	_, ok := h.lookup(workspace, host)
 	return ok
 }
 
 // Identity is the commit identity for a claim repository URL of the workspace.
 func (h *Hosts) Identity(workspace, repository, agent string) (string, string) {
 	if host, _, _, ok := repoKey(repository); ok && h != nil {
-		if b := h.bindings[[2]string{workspace, host}]; b.name != "" {
+		if b, _ := h.lookup(workspace, host); b.name != "" {
 			return b.name, b.email
 		}
 	}
@@ -224,8 +242,9 @@ func (h *Hosts) Identity(workspace, repository, agent string) (string, string) {
 // one, else the agent identity checkouts of unconfigured hosts use.
 func (h *Hosts) WorkspaceIdentity(workspace, agent string) (string, string) {
 	var name, email string
-	for key, b := range h.bindings {
-		if key[0] != workspace || b.name == "" {
+	for _, host := range h.gitHosts(workspace) {
+		b, _ := h.lookup(workspace, host)
+		if b.name == "" {
 			continue
 		}
 		if name != "" && (b.name != name || b.email != email) {
@@ -272,7 +291,7 @@ func plain(s string) bool {
 
 // resolve returns the upstream origin and the Authorization value, empty for anonymous hosts.
 func (h *Hosts) resolve(workspace, host string) (*url.URL, string, error) {
-	b, ok := h.bindings[[2]string{workspace, host}]
+	b, ok := h.lookup(workspace, host)
 	if !ok {
 		return nil, "", relay.ErrPolicy
 	}
