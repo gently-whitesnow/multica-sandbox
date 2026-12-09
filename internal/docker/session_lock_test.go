@@ -50,7 +50,13 @@ func TestSharedSessionWaitsForPreviousController(t *testing.T) {
 
 func TestSharedSessionGCSkipsPeerLockedVolumeAndRespectsAllow(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+	dockerStub := `#!/bin/sh
+if [ "$1" = "volume" ] && [ "$2" = "ls" ]; then
+  printf 'peer-busy ws/agent/1\nidle-expired ws/agent/2\n'
+fi
+exit 0
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(dockerStub), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -71,25 +77,27 @@ func TestSharedSessionGCSkipsPeerLockedVolumeAndRespectsAllow(t *testing.T) {
 	defer peerLock()
 
 	allowed := false
-	s := &Sessions{Dir: dir, Shared: true, TTL: time.Hour, Max: 10, Allow: func() bool { return allowed }}
+	s := &Sessions{Dir: dir, Shared: true, TTL: time.Hour, Max: 1, Allow: func() bool { return allowed }}
 	if _, ok, err := s.lockGC(); err != nil || ok {
 		t.Fatalf("lockGC when Allow=false = %v, %v; want false, nil", ok, err)
 	}
 	allowed = true
-	labels := map[string]string{"peer-busy": "ws/agent/1", "idle-expired": "ws/agent/2"}
-	doomed, err := s.plan(t.Context(), labels, nil, time.Now())
-	if err != nil {
+	if err := s.collect(t.Context(), "owner", false); err != nil {
 		t.Fatal(err)
 	}
-	if len(doomed) != 1 || doomed[0] != "idle-expired" {
-		t.Fatalf("doomed = %v; want [idle-expired]", doomed)
+	// peer-busy must remain; idle-expired must be removed (and kept decremented only on actual removal).
+	if _, err := os.Stat(filepath.Join(dir, "peer-busy")); err != nil {
+		t.Fatalf("peer-busy stamp removed while locked by peer: %v", err)
 	}
-	s.unreserve("idle-expired")
-	if s.reserve(t.Context(), idleVolume{name: "peer-busy", used: old}) {
-		t.Fatal("reserve succeeded on volume locked by peer slot")
+	if _, err := os.Stat(filepath.Join(dir, "idle-expired")); !os.IsNotExist(err) {
+		t.Fatalf("idle-expired stamp should have been removed: %v", err)
 	}
-	if !s.reserve(t.Context(), idleVolume{name: "idle-expired", used: old}) {
-		t.Fatal("reserve failed on unlocked idle volume")
+	// TouchSession updates mtime so a recovered session is not immediately expired.
+	if err := TouchSession(dir, "peer-busy"); err != nil {
+		t.Fatal(err)
 	}
-	s.unreserve("idle-expired")
+	info, err := os.Stat(filepath.Join(dir, "peer-busy"))
+	if err != nil || !info.ModTime().After(old) {
+		t.Fatalf("TouchSession did not advance mtime: err=%v mod=%v", err, info)
+	}
 }

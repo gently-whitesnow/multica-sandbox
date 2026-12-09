@@ -328,14 +328,19 @@ func (b *Projected) ownedWorkdir(ctx context.Context, owner, volume string, labe
 	if _, err := command(ctx, append(append([]string{"volume", "create", "--label", ownerLabel + "=" + owner}, labels...), volume)...); err != nil {
 		return err
 	}
-	_, err := command(ctx, "run", "--rm", "--name", volume+"-init", "--label", ownerLabel+"="+b.Owner, "--pull=never", "--runtime=runc",
-		"--network=none", "--read-only", "--user=0:0", "--cap-drop=ALL", "--cap-add=CHOWN", "--security-opt=no-new-privileges=true",
-		"--memory=32m", "--pids-limit=8", "--log-driver=none", "--mount=type=volume,source="+volume+",target=/work,volume-nocopy",
-		"--entrypoint", "/sandbox-helper", b.Helper, "init", "/work")
+	err := b.initWorkdir(ctx, volume)
 	if err != nil {
 		_, rmErr := command(ctx, "volume", "rm", "-f", volume)
 		err = errors.Join(err, rmErr)
 	}
+	return err
+}
+
+func (b *Projected) initWorkdir(ctx context.Context, volume string) error {
+	_, err := command(ctx, "run", "--rm", "--name", volume+"-init", "--label", ownerLabel+"="+b.Owner, "--pull=never", "--runtime=runc",
+		"--network=none", "--read-only", "--user=0:0", "--cap-drop=ALL", "--cap-add=CHOWN", "--security-opt=no-new-privileges=true",
+		"--memory=32m", "--pids-limit=8", "--log-driver=none", "--mount=type=volume,source="+volume+",target=/work,volume-nocopy",
+		"--entrypoint", "/sandbox-helper", b.Helper, "init", "/work")
 	return err
 }
 

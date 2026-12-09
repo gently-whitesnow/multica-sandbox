@@ -252,9 +252,11 @@ func (f *fleet) claim(ctx context.Context, execute func(context.Context, multica
 			ok, err := f.recoverSlots(ctx)
 			f.setRecoveryWait(ok, err)
 			if err != nil || !ok {
+				f.claimTurn.setGCReady(false)
 				return nil
 			}
 		}
+		f.claimTurn.setGCReady(true)
 	}
 	if f.autoAdmission != nil {
 		f.autoAdmission.Observe(len(f.active), f.clock())
@@ -349,11 +351,22 @@ type claimTurn struct {
 	path    string
 	journal *instance.Journal
 	unlock  func()
-	held    atomic.Bool
+	gcReady atomic.Bool
+	wake    chan struct{}
 }
 
-func (c *claimTurn) holds() bool {
-	return c.held.Load()
+func (c *claimTurn) gcAllowed() bool {
+	return c.gcReady.Load()
+}
+
+func (c *claimTurn) setGCReady(ready bool) {
+	prev := c.gcReady.Swap(ready)
+	if ready && !prev && c.wake != nil {
+		select {
+		case c.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (c *claimTurn) acquire() (bool, error) {
@@ -368,7 +381,6 @@ func (c *claimTurn) acquire() (bool, error) {
 		return false, err
 	}
 	c.unlock = unlock
-	c.held.Store(true)
 	return true, nil
 }
 
@@ -390,8 +402,8 @@ func (c *claimTurn) releaseWhenSettled() error {
 }
 
 func (c *claimTurn) release() {
+	c.gcReady.Store(false)
 	if c.unlock != nil {
-		c.held.Store(false)
 		c.unlock()
 		c.unlock = nil
 	}
@@ -414,6 +426,9 @@ func (f *fleet) setDraining(draining bool) {
 		return
 	}
 	f.draining = draining
+	if draining && f.claimTurn != nil {
+		f.claimTurn.setGCReady(false)
+	}
 	f.metrics.Draining(draining)
 	switch {
 	case draining:
@@ -433,6 +448,9 @@ func (f *fleet) setRetiring() {
 	}
 	f.retiring = true
 	f.draining = true
+	if f.claimTurn != nil {
+		f.claimTurn.setGCReady(false)
+	}
 	f.metrics.Draining(true)
 	f.log.Info("controller retiring", "active", len(f.active))
 }

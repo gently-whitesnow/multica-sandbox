@@ -22,7 +22,12 @@ import (
 )
 
 // mirrorLabel binds a reference mirror volume to its workspace (ADR 0035).
-const mirrorLabel = "io.multica-sandbox.mirror"
+const (
+	mirrorLabel     = "io.multica-sandbox.mirror"
+	mirrorOpLabel   = "io.multica-sandbox.mirror-op"
+	mirrorVolLabel  = "io.multica-sandbox.mirror-vol"
+	mirrorDropLabel = "io.multica-sandbox.mirror-drop"
+)
 
 // mirrorResources bound one refresh: git fetch and index-pack of a large repository.
 var mirrorResources = Resources{NanoCPUs: 1e9, Memory: 1 << 30, Pids: 128, NoFile: 1024, Workspace: 64 << 20, Tmp: 64 << 20, Shm: 8 << 20}
@@ -61,8 +66,14 @@ type Mirrors struct {
 	attempted map[string]time.Time
 	ready     map[string]bool
 	// using counts the checkouts cloning from a mirror; dropping holds mirrors being removed.
-	using    map[string]int
-	dropping map[string]bool
+	using     map[string]int
+	dropping  map[string]bool
+	dropStuck map[string]stuckDrop
+}
+
+type stuckDrop struct {
+	ids   []string
+	locks []func()
 }
 
 type flight struct {
@@ -104,7 +115,7 @@ func (m *Mirrors) Ensure(ctx context.Context, workspace, url string) (string, fu
 	}
 	err = touch(filepath.Join(m.Dir, id))
 	f := m.flights[id]
-	if f == nil && time.Since(m.attempted[id]) >= m.Refresh && (!m.Shared || !m.refreshedRecently(volume, key)) {
+	if f == nil && (!used || time.Since(m.attempted[id]) >= m.Refresh && (!m.Shared || !m.refreshedRecently(volume, key))) {
 		f = &flight{done: make(chan struct{})}
 		if m.flights == nil {
 			m.flights = map[string]*flight{}
@@ -172,6 +183,16 @@ func (m *Mirrors) refreshedRecently(volume, key string) bool {
 	return err == nil && time.Since(info.ModTime()) < m.Refresh
 }
 
+func (m *Mirrors) hasMirrorContainer(ctx context.Context, filters ...string) bool {
+	args := make([]string, 0, 2+len(filters)*2)
+	args = append(args, "ps", "-aq")
+	for _, f := range filters {
+		args = append(args, "--filter", f)
+	}
+	data, err := command(ctx, args...)
+	return err != nil || len(strings.Fields(string(data))) != 0
+}
+
 func (m *Mirrors) run(f *flight, id, workspace, volume, key, url string) {
 	ctx, cancel := context.WithTimeout(context.Background(), m.Timeout)
 	defer cancel()
@@ -184,6 +205,10 @@ func (m *Mirrors) run(f *flight, id, workspace, volume, key, url string) {
 			f.err = err
 		} else {
 			refreshUnlock = unlock
+		}
+		if f.err == nil && m.fetch == nil &&
+			(m.hasMirrorContainer(ctx, "label="+mirrorOpLabel+"="+id) || m.hasMirrorContainer(ctx, "label="+mirrorDropLabel+"="+volume)) {
+			f.err = instance.ErrInUse
 		}
 	}
 	if f.err == nil && (!m.Shared || !m.refreshedRecently(volume, key)) {
@@ -203,10 +228,12 @@ func (m *Mirrors) run(f *flight, id, workspace, volume, key, url string) {
 	}
 	m.mu.Lock()
 	delete(m.flights, id)
-	if m.attempted == nil {
-		m.attempted = map[string]time.Time{}
+	if !errors.Is(f.err, instance.ErrInUse) {
+		if m.attempted == nil {
+			m.attempted = map[string]time.Time{}
+		}
+		m.attempted[id] = time.Now()
 	}
-	m.attempted[id] = time.Now()
 	m.mu.Unlock()
 	if f.err != nil && !errors.Is(f.err, instance.ErrInUse) {
 		m.report(fmt.Errorf("refresh mirror %s: %w", id, f.err))
@@ -274,6 +301,8 @@ func (m *Mirrors) volume(ctx context.Context, workspace string) (string, error) 
 		if err != nil || json.Unmarshal(data, &volumes) != nil || len(volumes) != 1 ||
 			volumes[0].Labels[ownerLabel] != owner || volumes[0].Labels[mirrorLabel] != workspace {
 			err = errors.Join(err, fmt.Errorf("mirror volume %s is not bound to this workspace", name))
+		} else if m.Shared && b.Helper != "" {
+			err = b.initWorkdir(ctx, name)
 		}
 	}
 	if err != nil {
@@ -314,7 +343,8 @@ func (m *Mirrors) container(ctx context.Context, workspace, volume, key, url str
 		defer cancel()
 		err = errors.Join(err, r.Remove(cleanCtx), removeNetwork(cleanCtx, network, b.Peers))
 	}()
-	extra := append(bundles, "--mount=type=volume,source="+volume+",target=/mirror,volume-nocopy", "--env=GIT_CONFIG_NOSYSTEM=1", "--env=GIT_ALLOW_PROTOCOL=http")
+	extra := append(bundles, "--mount=type=volume,source="+volume+",target=/mirror,volume-nocopy", "--env=GIT_CONFIG_NOSYSTEM=1", "--env=GIT_ALLOW_PROTOCOL=http",
+		"--label", mirrorOpLabel+"="+volume+"/"+key, "--label", mirrorVolLabel+"="+volume)
 	environ := os.Environ()
 	for name, value := range env {
 		if strings.HasPrefix(name, "GIT_") && envPattern.MatchString(name) && !strings.ContainsRune(value, 0) {
@@ -407,53 +437,101 @@ func (m *Mirrors) evict(ctx context.Context, v idleMirror, r *Reclaim) error {
 // drop removes the mirrors still idle from a volume with the helper, as the attempt user
 // without network or capabilities, and records the sizes of what remains. A mirror the
 // volume holds without a record counts as used now, as upstream's missing stamp does.
-func (m *Mirrors) drop(ctx context.Context, volume string, mirrors []idleMirror, r *Reclaim) error {
-	keys := []string{}
-	locks := []func(){}
-	if m.Shared {
-		for _, v := range mirrors {
-			useUnlock, err := instance.Lock(filepath.Join(m.Dir, volume, v.key+".use.lock"))
-			if err != nil {
-				continue
-			}
-			refreshUnlock, err := instance.Lock(filepath.Join(m.Dir, volume, v.key+".refresh.lock"))
-			if err != nil {
-				useUnlock()
-				continue
-			}
-			id := volume + "/" + v.key
-			m.mu.Lock()
-			if m.dropping == nil {
-				m.dropping = map[string]bool{}
-			}
-			info, statErr := os.Stat(filepath.Join(m.Dir, id))
-			if m.using[id] == 0 && m.flights[id] == nil && !m.dropping[id] && statErr == nil && !info.ModTime().After(v.used) {
-				m.dropping[id] = true
-				keys = append(keys, v.key)
-				locks = append(locks, useUnlock, refreshUnlock)
-			} else {
-				refreshUnlock()
-				useUnlock()
-			}
-			m.mu.Unlock()
+func (m *Mirrors) reapDropStuck(ctx context.Context) {
+	m.mu.Lock()
+	if len(m.dropStuck) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	containers := make([]string, 0, len(m.dropStuck))
+	for name := range m.dropStuck {
+		containers = append(containers, name)
+	}
+	m.mu.Unlock()
+	for _, name := range containers {
+		if m.hasMirrorContainer(ctx, "name=^/"+name+"$") {
+			continue
 		}
-	} else {
+		m.mu.Lock()
+		stuck, ok := m.dropStuck[name]
+		if ok {
+			delete(m.dropStuck, name)
+			for _, id := range stuck.ids {
+				delete(m.dropping, id)
+			}
+		}
+		m.mu.Unlock()
+		for _, unlock := range stuck.locks {
+			unlock()
+		}
+	}
+}
+
+func (m *Mirrors) drop(ctx context.Context, volume string, mirrors []idleMirror, r *Reclaim) error {
+	m.reapDropStuck(ctx)
+	keys := []string{}
+	ids := []string{}
+	locks := []func(){}
+	var lockErr error
+	for _, v := range mirrors {
+		id := volume + "/" + v.key
+		if _, statErr := os.Stat(filepath.Join(m.Dir, id)); errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		var useUnlock, refreshUnlock func()
+		if m.Shared {
+			var err error
+			useUnlock, err = instance.Lock(filepath.Join(m.Dir, volume, v.key+".use.lock"))
+			if err != nil {
+				if !errors.Is(err, instance.ErrInUse) {
+					lockErr = errors.Join(lockErr, err)
+				}
+				continue
+			}
+			refreshUnlock, err = instance.Lock(filepath.Join(m.Dir, volume, v.key+".refresh.lock"))
+			if err != nil {
+				useUnlock()
+				if !errors.Is(err, instance.ErrInUse) {
+					lockErr = errors.Join(lockErr, err)
+				}
+				continue
+			}
+		}
 		m.mu.Lock()
 		if m.dropping == nil {
 			m.dropping = map[string]bool{}
 		}
-		for _, v := range mirrors {
-			id := volume + "/" + v.key
-			info, err := os.Stat(filepath.Join(m.Dir, id))
-			if m.using[id] == 0 && m.flights[id] == nil && !m.dropping[id] && err == nil && !info.ModTime().After(v.used) {
-				m.dropping[id] = true
-				keys = append(keys, v.key)
+		info, statErr := os.Stat(filepath.Join(m.Dir, id))
+		if m.using[id] == 0 && m.flights[id] == nil && !m.dropping[id] && statErr == nil && !info.ModTime().After(v.used) {
+			m.dropping[id] = true
+			keys = append(keys, v.key)
+			ids = append(ids, id)
+			if useUnlock != nil {
+				locks = append(locks, useUnlock, refreshUnlock)
 			}
+		} else if useUnlock != nil {
+			refreshUnlock()
+			useUnlock()
 		}
 		m.mu.Unlock()
 	}
+	release := func() {
+		m.mu.Lock()
+		for _, id := range ids {
+			delete(m.dropping, id)
+		}
+		m.mu.Unlock()
+		for _, unlock := range locks {
+			unlock()
+		}
+	}
+	if m.Shared && len(keys) > 0 && m.hasMirrorContainer(ctx, "label="+mirrorVolLabel+"="+volume) {
+		release()
+		return lockErr
+	}
 	container := volume + "-gc"
-	out, err := commandWithin(ctx, gcTimeout, append([]string{"run", "--rm", "--name", container, "--label", ownerLabel + "=" + m.Workloads.Owner, "--pull=never", "--runtime=runc",
+	out, err := commandWithin(ctx, gcTimeout, append([]string{"run", "--rm", "--name", container, "--label", ownerLabel + "=" + m.Workloads.Owner,
+		"--label", mirrorVolLabel + "=" + volume, "--label", mirrorDropLabel + "=" + volume, "--pull=never", "--runtime=runc",
 		"--network=none", "--read-only", "--user=" + AttemptUser, "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
 		"--memory=64m", "--pids-limit=16", "--log-driver=none", "--mount=type=volume,source=" + volume + ",target=/mirror,volume-nocopy",
 		"--entrypoint", "/sandbox-helper", m.Workloads.Helper, "drop", "/mirror"}, keys...)...)
@@ -466,8 +544,16 @@ func (m *Mirrors) drop(ctx context.Context, volume string, mirrors []idleMirror,
 	}
 	if err != nil {
 		if _, rmErr := command(context.WithoutCancel(ctx), "rm", "-f", container); rmErr != nil {
-			// A cut helper may still run: the mirrors stay held.
-			return errors.Join(err, rmErr)
+			// A cut helper may still run: retain dropping state and lock fds until Docker confirms exit.
+			if len(ids) > 0 {
+				m.mu.Lock()
+				if m.dropStuck == nil {
+					m.dropStuck = map[string]stuckDrop{}
+				}
+				m.dropStuck[container] = stuckDrop{ids: ids, locks: locks}
+				m.mu.Unlock()
+			}
+			return errors.Join(lockErr, err, rmErr)
 		}
 	} else {
 		r.Mirrors += len(keys)
@@ -495,7 +581,7 @@ func (m *Mirrors) drop(ctx context.Context, volume string, mirrors []idleMirror,
 		unlock()
 	}
 	if u.Mirrors == nil {
-		return err
+		return errors.Join(lockErr, err)
 	}
 	for key := range u.Mirrors {
 		if path := filepath.Join(m.Dir, volume, key); mirrorKey.MatchString(key) {
@@ -505,5 +591,5 @@ func (m *Mirrors) drop(ctx context.Context, volume string, mirrors []idleMirror,
 		}
 	}
 	data, _ := json.Marshal(u.Mirrors)
-	return errors.Join(err, os.WriteFile(filepath.Join(m.Dir, volume+".gc"), data, 0600))
+	return errors.Join(lockErr, err, os.WriteFile(filepath.Join(m.Dir, volume+".gc"), data, 0600))
 }

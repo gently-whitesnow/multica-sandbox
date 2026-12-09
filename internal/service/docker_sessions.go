@@ -54,7 +54,8 @@ func configureSessions(ctx context.Context, c Config, stateDir string, api issue
 		workloads.Sessions.Shared = true
 		workloads.Sessions.ContainerOwner = workloads.Owner
 		if c.handover != nil {
-			workloads.Sessions.Allow = c.handover.turn.holds
+			workloads.Sessions.Allow = c.handover.turn.gcAllowed
+			workloads.Sessions.Wake = c.handover.turn.wake
 		}
 	}
 	if err := os.MkdirAll(workloads.Sessions.Dir, 0700); err != nil {

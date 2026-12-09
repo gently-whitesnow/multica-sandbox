@@ -120,11 +120,24 @@ func TestSharedMirrorsCoordinateUseRefreshAndDrop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquire exclusive drop lock after release: %v", err)
 	}
-	defer dropUnlock()
 	if gotKey, _, ok := blue.Ensure(t.Context(), ws, repoURL); ok || gotKey != "" {
+		dropUnlock()
 		t.Fatalf("Ensure succeeded while mirror was being dropped: key=%q ok=%v", gotKey, ok)
 	}
 	if _, err := os.Stat(filepath.Join(dir, vol, key+".refreshed")); err != nil {
+		dropUnlock()
 		t.Fatalf("expected .refreshed marker: %v", err)
+	}
+	// Simulate peer drop removing both stamp and .refreshed; blue's stale m.attempted must not suppress re-fetch.
+	_ = os.Remove(filepath.Join(dir, vol, key))
+	_ = os.Remove(filepath.Join(dir, vol, key+".refreshed"))
+	dropUnlock()
+	if _, rel, ok := blue.Ensure(t.Context(), ws, repoURL); !ok {
+		t.Fatal("blue.Ensure did not refresh after peer drop")
+	} else {
+		rel()
+	}
+	if got := fetches.Load(); got != 2 {
+		t.Fatalf("fetch count after peer drop = %d; want 2", got)
 	}
 }

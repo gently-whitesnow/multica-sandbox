@@ -29,6 +29,8 @@ type Backend struct {
 	Runtime string
 	// SessionOwner keeps retained workdirs stable when transient resources use a slot-specific Owner.
 	SessionOwner string
+	// TouchSession, when set, records recovery time for mounted session volumes before Reconcile removes containers.
+	TouchSession func(volume string) error
 }
 
 func (b *Backend) sessionOwner() string {
@@ -142,6 +144,15 @@ func (b *Backend) Reconcile(ctx context.Context) error {
 		return err
 	}
 	for _, id := range strings.Fields(string(data)) {
+		if b.TouchSession != nil {
+			if mounts, mErr := command(ctx, "inspect", "--format", `{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}`, id); mErr == nil {
+				for _, vol := range strings.Fields(string(mounts)) {
+					if strings.HasPrefix(vol, "multica-sandbox-session-") {
+						_ = b.TouchSession(vol)
+					}
+				}
+			}
+		}
 		// After a crash under memory pressure leftovers exit as slowly as attempts do.
 		if _, err = commandWithin(ctx, RemoveTimeout, "rm", "-fv", id); err != nil {
 			return err
