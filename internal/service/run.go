@@ -123,6 +123,14 @@ func run(ctx context.Context, c Config, stateDir, tokenPath string, out io.Write
 			return err
 		}
 		p.Launch = launch.Start
+		if launch.Supplements != nil {
+			p.StartTask = func(ctx context.Context, task multica.Task) (bool, error) {
+				if task.IssueID == "" && task.ChatSessionID == "" {
+					return false, api.Start(ctx, task)
+				}
+				return api.StartWithSupplement(ctx, task)
+			}
+		}
 		agentAPI := &agentFleetAPI{Client: api, inference: launch.Inference, server: strings.TrimRight(c.Server, "/")}
 		p.API = agentAPI
 		return serveFleet(ctx, c, stateDir, agentAPI, &p, attempts.claimPolicy)

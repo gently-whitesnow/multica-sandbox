@@ -17,6 +17,7 @@ type Runtime struct {
 
 // Task excludes arbitrary claim payloads; AuthToken stays redacted and in memory (ADR 0014).
 type Task struct {
+	SupplementNegotiated   bool              `json:"-"`
 	AuthToken              Secret            `json:"auth_token"`
 	TriggerCommentID       string            `json:"trigger_comment_id"`
 	TriggerThreadID        string            `json:"trigger_thread_id"`
@@ -155,9 +156,8 @@ func (c *Client) RenewPreparation(ctx context.Context, t Task) error {
 
 // Start is fenced by dispatched_at, so the upstream daemon replays it on transient failure.
 func (c *Client) Start(ctx context.Context, t Task) error {
-	return retry(ctx, startRetry, func(ctx context.Context) error {
-		return c.taskPost(ctx, t.ID, "start", map[string]any{"runtime_id": t.RuntimeID, "dispatched_at": t.DispatchedAt, "capabilities": []string{}})
-	})
+	_, err := c.start(ctx, t, false)
+	return err
 }
 func (c *Client) Status(ctx context.Context, id string) (string, error) {
 	if !validID(id) {

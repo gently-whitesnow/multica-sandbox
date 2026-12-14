@@ -38,7 +38,9 @@ type Probe struct {
 	Finished func(Finish)
 	Started  func(multica.Task, time.Time)
 	Launch   func(context.Context, multica.Task) (execution.Run, error)
-	Journal  *instance.Journal
+	// StartTask optionally negotiates runtime capabilities on the fenced Start.
+	StartTask func(context.Context, multica.Task) (bool, error)
+	Journal   *instance.Journal
 }
 
 // Finish is a reported attempt: Failure is nil on completion; Started is zero when the
@@ -95,7 +97,7 @@ func (p *Probe) Run(ctx context.Context, runtime string) error {
 func (p *Probe) execute(ctx context.Context, t multica.Task, ticks <-chan time.Time, beat bool) (result error) {
 	p.observe("claimed", t.ID)
 	f := Finish{Task: t, Claimed: time.Now()}
-	started, err := p.start(ctx, t)
+	started, err := p.start(ctx, &t)
 	if err != nil || !started {
 		return err
 	}

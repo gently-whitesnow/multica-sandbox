@@ -151,3 +151,4 @@ image mounts need containerd image store and lack `nosuid`/`nodev` (re-run
 **Inspection sources:** Multica `server/internal/daemon/{types,client,prompt,gc}.go`,
 `server/internal/handler/daemon.go`, `server/pkg/agent/opencode_acp.go`; OpenCode
 `packages/opencode/src/acp/`.
+[Steering active runs](../../adrs/0038-opencode-task-supplements.md)

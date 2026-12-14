@@ -98,6 +98,9 @@ func openCodeAdapter(ctx context.Context, c Config, stateDir string, api *multic
 	if err = serveMulticaAndGitRelays(ctx, c, api, workloads, adapter); err != nil {
 		return nil, nil, err
 	}
+	if docker, ok := workloads.(*dockerWorkloads); ok && docker.supplement && adapter.Relay != nil && len(adapter.Command) == 0 {
+		adapter.Supplements = api
+	}
 	source, grants, err := openCodeInference(ctx, c, api)
 	if err != nil {
 		return nil, nil, err

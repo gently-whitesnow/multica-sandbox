@@ -49,6 +49,9 @@ func imageVersion(output []byte) string {
 	return version
 }
 
+// ImageSupportsSupplement gates the version whose upstream extension has been verified.
+func ImageSupportsSupplement(output []byte) bool { return imageVersion(output) == "2.5.1" }
+
 // ImageProbe reports image facts the adapter relies on. Its output is image-controlled data.
 // OpenCode merges the probed paths over the projected configuration (managed and parent-directory config).
 var ImageProbe = []string{"/bin/sh", "-c", `for p in /etc/opencode /opencode.json /opencode.jsonc /.opencode; do if [ -e "$p" ]; then echo "override $p"; fi; done

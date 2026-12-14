@@ -46,6 +46,9 @@ var quiet = slog.New(slog.DiscardHandler)
 // configuration remains the permission authority.
 func (r *running) converse(ctx context.Context, stdin io.Writer, stdout io.Reader) error {
 	client := &acpClient{events: r.events, calls: map[string]*toolCall{}, shells: map[string]bool{}}
+	if r.task.SupplementNegotiated {
+		client.ready = make(chan struct{})
+	}
 	conn := acp.NewClientSideConnection(client, stdin, stdout)
 	conn.SetLogger(quiet)
 	stop := r.events.flushEvery(reportInterval)
@@ -59,6 +62,12 @@ func (r *running) converse(ctx context.Context, stdin io.Writer, stdout io.Reade
 	}
 	if len(r.connections) != 0 && !init.AgentCapabilities.McpCapabilities.Http {
 		return &execution.AgentFailure{Message: "opencode does not accept HTTP MCP servers"}
+	}
+	if r.task.SupplementNegotiated {
+		meta, _ := init.Meta["steering"].(map[string]any)
+		if meta["supported"] != true {
+			return &execution.AgentFailure{Message: "OpenCode ACP did not advertise steering"}
+		}
 	}
 	r.v2 = init.AgentInfo != nil && major(init.AgentInfo.Version) >= 2
 	session, err := r.open(setup, conn, client, init.AgentCapabilities.LoadSession)
@@ -138,6 +147,8 @@ func (r *running) ask(ctx context.Context, conn *acp.ClientSideConnection, clien
 		response, err := conn.Prompt(turn, acp.PromptRequest{SessionId: id, Prompt: []acp.ContentBlock{acp.TextBlock(string(r.prompt))}})
 		replied <- answer{response, err}
 	}()
+	stopSupplements := r.startSupplements(ctx, conn, id, client.ready)
+	defer stopSupplements()
 	var a answer
 	select {
 	case a = <-replied:
@@ -151,6 +162,7 @@ func (r *running) ask(ctx context.Context, conn *acp.ClientSideConnection, clien
 		}
 		return ctx.Err()
 	}
+	stopSupplements()
 	if a.err != nil {
 		return r.failure(ctx, conn, a.err)
 	}
@@ -340,6 +352,8 @@ type toolCall struct {
 // tool_call frame names the tool. Child-session updates keep tool calls and drop text.
 type acpClient struct {
 	events *eventStream
+	ready  chan struct{}
+	once   sync.Once
 
 	mu        sync.Mutex
 	session   acp.SessionId
@@ -392,6 +406,12 @@ func (c *acpClient) SessionUpdate(_ context.Context, n acp.SessionNotification) 
 	}
 	_, child := u.Meta["opencode/child-session"]
 	child = child || n.SessionId != c.session
+	if !child && c.ready != nil {
+		switch u.Kind {
+		case "user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call":
+			c.once.Do(func() { close(c.ready) })
+		}
+	}
 	switch u.Kind {
 	case "agent_message_chunk", "agent_thought_chunk":
 		var block struct {

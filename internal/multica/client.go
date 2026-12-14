@@ -141,7 +141,7 @@ func (c *Client) send(ctx context.Context, method, path string, body any, read i
 	}
 	data, err = io.ReadAll(io.LimitReader(resp.Body, int64(read)+1))
 	if err != nil {
-		return nil, fmt.Errorf("read Multica response")
+		return nil, errTransport
 	}
 	if len(data) > read {
 		return nil, fmt.Errorf("Multica response exceeds limit")
@@ -239,7 +239,8 @@ func (c *Client) Instrument(m *metrics.Metrics, log *slog.Logger) { c.metrics, c
 var routeWords = map[string]bool{"api": true, "daemon": true, "workspaces": true, "repos": true, "tasks": true, "claim": true,
 	"issues": true, "gc-check": true, "runtimes": true, "status": true, "register": true, "heartbeat": true, "env": true,
 	"recover-orphans": true, "prepare-lease": true, "start": true, "messages": true, "cancel-ack": true, "complete": true,
-	"fail": true, "usage": true, "session": true, "models": true, "update": true, "local-skills": true, "import": true, "result": true}
+	"fail": true, "usage": true, "session": true, "models": true, "update": true, "local-skills": true, "import": true, "result": true,
+	"supplements": true, "ack": true}
 
 // Route is the request path template: no query and identifiers as {id}.
 func Route(path string) string {
