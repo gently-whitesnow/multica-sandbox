@@ -17,10 +17,12 @@ those which release runs or whether it carries a given fix.
   breaking configuration change. A test keeps the format.
 - The image build reads `VERSION` into the controller. `sandbox_build_info` carries
   `version` next to `revision`, and the `controller ready` log names both.
-- `images.yml` tags every image `v<VERSION>` as well as the commit, labels it
+- On `master`, `images.yml` tags every image `v<VERSION>` as well as the commit, labels it
   `org.opencontainers.image.version` and records the version in the release
   artifact. It refuses a version whose Git tag `v<VERSION>` marks another commit,
   then creates that tag.
+- For a feature branch, `images.yml` publishes commit-tagged candidate images
+  and records their digests.
 - `deploy.yml` names the version in its summary.
 
 ## Consequences

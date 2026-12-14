@@ -27,6 +27,7 @@ func init() { mcpSettle = 10 * time.Millisecond }
 // fakeAgent speaks the agent side of ACP like `opencode acp`, one JSON-RPC message per line.
 type fakeAgent struct {
 	version string
+	steer   func(json.RawMessage) any
 	// updates are sent, in order, before the prompt is answered.
 	updates []map[string]any
 	// stop answers the prompt; empty waits for session/cancel and answers cancelled.
@@ -87,7 +88,11 @@ func (f *fakeAgent) serve(out io.WriteCloser, in io.Reader) {
 		f.mu.Unlock()
 		switch m.Method {
 		case "initialize":
-			reply(m.ID, map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "OpenCode", "version": f.version}, "agentCapabilities": map[string]any{"loadSession": true, "mcpCapabilities": map[string]any{"http": true}}})
+			result := map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "OpenCode", "version": f.version}, "agentCapabilities": map[string]any{"loadSession": true, "mcpCapabilities": map[string]any{"http": true}}}
+			if f.steer != nil {
+				result["_meta"] = map[string]any{"steering": map[string]bool{"supported": true}}
+			}
+			reply(m.ID, result)
 		case "session/new":
 			reply(m.ID, map[string]any{"sessionId": "ses_fresh"})
 		case "session/load":
@@ -99,6 +104,8 @@ func (f *fakeAgent) serve(out io.WriteCloser, in io.Reader) {
 			reply(m.ID, map[string]any{})
 		case "session/cancel":
 			once.Do(func() { close(cancelled) })
+		case "_session/steering":
+			reply(m.ID, f.steer(m.Params))
 		case "session/prompt":
 			var p struct {
 				SessionID string `json:"sessionId"`

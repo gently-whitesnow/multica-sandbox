@@ -17,7 +17,8 @@ func (e *UncertainStartError) Error() string {
 }
 func (e *UncertainStartError) Unwrap() error { return e.Err }
 
-func (p *Probe) start(ctx context.Context, task multica.Task) (bool, error) {
+func (p *Probe) start(ctx context.Context, current *multica.Task) (bool, error) {
+	task := *current
 	if err := p.API.RenewPreparation(ctx, task); err != nil {
 		// No Start was sent. Drop the recorded claim so a drain can finish.
 		return false, errors.Join(err, p.forget(task))
@@ -30,7 +31,13 @@ func (p *Probe) start(ctx context.Context, task multica.Task) (bool, error) {
 			return false, err
 		}
 	}
-	if err := p.API.Start(ctx, task); err != nil {
+	var err error
+	if p.StartTask != nil {
+		current.SupplementNegotiated, err = p.StartTask(ctx, task)
+	} else {
+		err = p.API.Start(ctx, task)
+	}
+	if err != nil {
 		if multica.Conflict(err) {
 			p.observe("start-rejected", task.ID)
 			return false, p.forget(task)

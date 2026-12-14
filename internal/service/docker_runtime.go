@@ -48,6 +48,7 @@ func (d dockerRuntime) probeBackend() execution.Backend { return d.Backend }
 func (dockerRuntime) supportsLoopbackForward() bool { return true }
 
 type dockerWorkloads struct {
+	supplement bool
 	*docker.Projected
 	config Config
 	dir    string
@@ -86,7 +87,12 @@ func (w *dockerWorkloads) prepare(ctx context.Context) error {
 	if w.Bundles, err = bundles(c.OpenCode, c.Tools); err != nil {
 		return err
 	}
-	return inspectOpenCodeImage(ctx, c, w.Projected, git)
+	report, err := w.Projected.Output(ctx, opencode.ImageProbe)
+	if err != nil {
+		return fmt.Errorf("inspect agent image: %w", err)
+	}
+	w.supplement = opencode.ImageSupportsSupplement(report)
+	return inspectOpenCodeImage(ctx, c, w.Projected, report, git)
 }
 
 func (w *dockerWorkloads) validateConnectivity(ctx context.Context) error {
@@ -122,12 +128,7 @@ func (w *dockerWorkloads) claimPolicy() (claimAdmission, error) {
 	return dockerAdmission(w.config, w.Pool)
 }
 
-func inspectOpenCodeImage(ctx context.Context, c Config, workloads *docker.Projected, git bool) error {
-	// The digest-pinned image cannot change, so one startup inspection covers every attempt.
-	report, err := workloads.Output(ctx, opencode.ImageProbe)
-	if err != nil {
-		return fmt.Errorf("inspect agent image: %w", err)
-	}
+func inspectOpenCodeImage(ctx context.Context, c Config, workloads *docker.Projected, report []byte, git bool) error {
 	revision, err := cliRevision(c.OpenCode)
 	if err != nil {
 		return err

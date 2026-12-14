@@ -5,7 +5,7 @@ name: Images
 # Each image also leaves a release-<image>-<os>-<arch> artifact; deploy.yml (ADR 0031)
 # rolls out the controller digest recorded for its commit. Images are tagged with the
 # commit and with VERSION (vMAJOR.MINOR.PATCH); a version marks one commit, kept as the
-# Git tag v<VERSION>.
+# Git tag v<VERSION>. Feature branches publish only commit-tagged candidates.
 on:
   workflow_dispatch:
     inputs:
@@ -45,10 +45,12 @@ jobs:
       - id: version
         run: |
           version=$(cat VERSION)
-          tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
-          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
-            echo "v$version already marks $tagged: bump VERSION for a new release" >&2
-            exit 1
+          if [ "$GITHUB_REF" = refs/heads/master ]; then
+            tagged=$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)
+            if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "v$version already marks $tagged: bump VERSION for a new release" >&2
+              exit 1
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: upstream
@@ -85,7 +87,7 @@ jobs:
           provenance: false
           tags: |
             ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ github.sha }}
-            ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:v${{ steps.version.outputs.version }}
+            ${{ github.ref == 'refs/heads/master' && format('ghcr.io/{0}/{1}:v{2}', github.repository_owner, matrix.image, steps.version.outputs.version) || '' }}
           labels: |
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -101,13 +103,14 @@ jobs:
             --arg digest "$DIGEST" --arg platform "$PLATFORM" --arg version "$VERSION" \
             '{version: $version, sha: $sha, ref: $ref, image: $image, digest: $digest, platform: $platform}' > release.json
           echo "name=release-${{ matrix.image }}-${PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
-          echo "$IMAGE:v$VERSION@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ steps.release.outputs.name }}
           path: release.json
           if-no-files-found: error
   tag:
+    if: github.ref == 'refs/heads/master'
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 5

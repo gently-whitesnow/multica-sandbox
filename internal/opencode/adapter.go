@@ -52,6 +52,7 @@ type Adapter struct {
 	Authority          Authority
 	Workloads          Workloads
 	Status             Status
+	Supplements        SupplementAPI
 	// Command replaces the `opencode acp` argv; it must speak ACP on stdio.
 	Command  []string
 	Reporter Reporter
